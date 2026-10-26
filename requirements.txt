@@ -15,6 +15,11 @@ pyarrow==17.0.0         # parquet engine for delta-only training-set storage
 # clear ImportError without it; every other features_type is unaffected.
 descriptastorus @ git+https://github.com/bp-kelley/descriptastorus@9a190343bcd3cfd35142d378d952613bcac40797
 
+# ML_Hub_API (mltrail/api.py) only. All three run offline, with no telemetry (checked 2026-10-26).
+fastapi==0.141.1
+uvicorn==0.52.4
+pydantic==2.13.4
+
 # Optional backends, live in separate envs (not required for the core):
-#   chemprop    # ChemProp checkpoints — present in the `reinvent` env
+#   chemprop==2.2.4  # the `chemprop` env runs mltrail/chemprop_worker.py (config chemprop.python)
 #   reinvent    # generative models are metadata-only in MLTrail; never imported

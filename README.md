@@ -74,6 +74,9 @@ date_format: "%Y%m%d_%H%M%S"
 #     H236: compute_H236_features
 ```
 
+`config.yaml` also has a `chemprop:` section (the chemprop env's python, for the worker) and an `api:`
+section (the models that the ML_Hub_API serves).
+
 MLTrail ships **standalone featurizers** (`MF_2048`, `H236`) that depend only on RDKit — it
 featurizes on its own, no external path. They are vendored bit-for-bit from the shared
 `Rdkit_tools` (a parity test enforces this), and an external module still overrides when
@@ -143,14 +146,45 @@ in the summary line).
 
 chemprop models are registered like any other — `--framework chemprop`, the `--model_path` a trained
 chemprop model directory (or a `.pt`/`.ckpt` checkpoint), and `--target_columns` naming the (multitask)
-endpoints, which become the prediction output columns. No `features_type` featurizer is used — chemprop
-builds its graph from SMILES itself (`features_type: smiles`).
+endpoints, which become the prediction output columns. `features_type` says what chemprop gets:
 
-Because chemprop is not a dependency of MLTrail's own env, prediction **shells out to a chemprop CLI**,
-configured under `chemprop:` in `config.yaml` (`cli:` = the chemprop executable, `accelerator:` =
-cpu|gpu|auto). This works whether MLTrail runs from the `ML` env (shells to the chemprop env's binary)
-or from the `chemprop` env (`chemprop` on PATH). A registered chemprop model then predicts through the
-exact same `--predict` / `registry.predict(...)` path as sklearn models, returning one column per target.
+- `smiles`: the SMILES only. chemprop builds its graph from the SMILES.
+- `smiles+DS`: the SMILES plus the H237 `DS_` descriptor columns that the model directory's
+  `deploy_meta.json` lists in `descriptor_cols` (the ADME chemprop models).
+
+chemprop is not a dependency of MLTrail's own env. So a **worker process**
+(`mltrail/chemprop_worker.py`) runs with the chemprop env's python (`chemprop.python` in
+`config.yaml`), loads each checkpoint once, and predicts on the CPU. It reads the molecules as
+`chemprop predict` does, so it gives the CLI's values (bit for bit in float32). `registry.predict(...)`
+starts a worker for the call and stops it at the end; the API keeps one worker alive. A registered
+chemprop model predicts through the same `--predict` / `registry.predict(...)` path as sklearn models,
+and returns one column per target.
+
+### ML_Hub_API: predictions over HTTP
+
+`mltrail/api.py` serves selected models as a JSON API to other services on this machine (first
+client: the chemistry-services hub). Spec: `ADME_ML/docs/2026-10-21_ml-hub-api.md`; delivery report:
+[`docs/2026-10-26_ml-hub-api-report.md`](docs/2026-10-26_ml-hub-api-report.md).
+
+- `GET /models`: one object per served model (`key`, `name`, `unit`, `kind`, `positive_class`,
+  `confidence`, `version`).
+- `POST /models/{key}/predict`: a JSON array of `{"mol_id": str, "mol_smi": str, ...}`. The answer is
+  the same array in the same order, each object plus `ppty_predicted` (raw units, or P(positive
+  class)) and `ppty_confidence` (in [0, 1], or `null`). A molecule that cannot be scored gets `null`.
+
+The `api:` section of `config/config.yaml` lists the served models: a value model (`value_id`) and
+the model and method of the confidence (`confidence_id`, `confidence: conf_recal | vote_margin`).
+The shared functions for raw units and confidence are in `mltrail/postprocess.py`.
+
+```bash
+# run it by hand (the service does the same; one worker, localhost only)
+cd /home/gtamo/MLTrail
+OMP_NUM_THREADS=64 /home/gtamo/miniconda3/envs/ML/bin/uvicorn mltrail.api:app --host 127.0.0.1 --port 8060 --workers 1
+curl -s http://127.0.0.1:8060/models
+```
+
+The API loads every model at start (approximately 15 s), so restart it after a retrain. The unit file
+[`ml-hub-api.service`](ml-hub-api.service) holds the install commands (they need sudo).
 
 ### Inspecting the registry
 
@@ -200,13 +234,23 @@ PYTHONPATH=/home/gtamo/MLTrail python -m unittest discover -s tests   # all
 python tests/test_registry.py                                         # one module
 ```
 
+`tests/test_api_live.py` checks the API on the real vault (every served model against `predict()`,
+and the chemprop worker against the chemprop CLI). It takes approximately 90 s, so it runs only on request:
+
+```bash
+MLTRAIL_LIVE_TESTS=1 OMP_NUM_THREADS=64 PYTHONPATH=/home/gtamo/MLTrail python -m unittest tests/test_api_live.py
+```
+
 ---
 
 ## Repo layout
 
 ```
 mltrail/          config · schema · registry · readers · featurizers · backends · predict · training_sets · cli
+                  api (ML_Hub_API) · postprocess (raw units, confidence) · chemprop_worker (runs in the chemprop env)
 config/           config.yaml
+docs/             handoff + the ML_Hub_API delivery report
+ml-hub-api.service  systemd unit of the API
 vignettes/        demo.ipynb   (public SMILES + synthetic models; mirrors the test suite)
 tests/            stdlib unittest suite
 wiki/             wiki.md — durable project memory

@@ -1,0 +1,22 @@
+# ML_Hub_API: the MLTrail models as a JSON API on 127.0.0.1:8060 (mltrail/api.py).
+# Install on bizon (needs sudo):
+#   sudo cp /home/gtamo/MLTrail/ml-hub-api.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ml-hub-api
+# Check: curl -s http://127.0.0.1:8060/models   (the models load in about 15 s after a start)
+# Restart after a retrain, so the API loads the new model versions: sudo systemctl restart ml-hub-api
+[Unit]
+Description=ML_Hub_API (MLTrail models, FastAPI)
+After=network.target
+RequiresMountsFor=/data2/MLTrail_vault
+
+[Service]
+User=gtamo
+WorkingDirectory=/home/gtamo/MLTrail
+# bizon has 256 cores, above the 128-thread cap of OpenBLAS: without this, numpy and sklearn crash
+Environment=OMP_NUM_THREADS=64
+ExecStart=/home/gtamo/miniconda3/envs/ML/bin/uvicorn mltrail.api:app --host 127.0.0.1 --port 8060 --workers 1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

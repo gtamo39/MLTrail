@@ -1,0 +1,191 @@
+"""ML_Hub_API: serve MLTrail models as a small JSON API to other services on this machine.
+
+    GET  /models               -> one object per served model: key, name, unit, kind,
+                                  positive_class, confidence, version
+    POST /models/{key}/predict -> the request array (objects with string mol_id, mol_smi), each
+                                  object plus ppty_predicted and ppty_confidence, in the same order
+
+Config `api.models` lists the served models: a value model (`value_id`, gives ppty_predicted in
+raw units) and the model + method of the confidence (`confidence_id`, `confidence`). The lifespan
+handler loads every model once; a model that fails to load is left out of /models and answers
+503. A lock serialises the predictions. No structure reaches the log. Run it with one worker:
+
+    OMP_NUM_THREADS=64 uvicorn mltrail.api:app --host 127.0.0.1 --port 8060 --workers 1
+"""
+import logging
+import math
+import threading
+import time
+from contextlib import asynccontextmanager
+
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict
+from rdkit import RDLogger
+
+from .backends import ChempropWorker, align_features
+from .config import default_config
+from .postprocess import conf_recal, inverse_transform, tree_std, vote_margin
+from .predict import load_predictor, predict_frame
+from .registry import Registry
+
+CONFIDENCE_METHODS = (None, "conf_recal", "vote_margin")
+
+# mute the RDKit and descriptastorus logs
+RDLogger.DisableLog("rdApp.*")
+logging.getLogger("descriptastorus").setLevel(logging.CRITICAL + 1)
+
+# one log line per request: model key, molecules, nulls, seconds
+log = logging.getLogger("mltrail.api")
+log.setLevel(logging.INFO)
+log.propagate = False
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter("%(levelname)s: mltrail.api %(message)s"))
+log.addHandler(handler)
+
+
+class Molecule(BaseModel):
+    """One request object: string `mol_id` and `mol_smi`; any other key is kept and echoed."""
+
+    model_config = ConfigDict(extra="allow")
+    mol_id: str
+    mol_smi: str
+
+
+def number(x):
+    """A JSON number, or None for NaN and ±inf."""
+    return float(x) if math.isfinite(x) else None
+
+
+def load_entry(key, spec, registry, config, worker):
+    """Load the models of one `api.models` entry once; return them with its GET /models object."""
+    ids = list(dict.fromkeys([spec["value_id"], spec.get("confidence_id", spec["value_id"])]))
+    entries = [registry.details(i) for i in ids]
+    value = load_predictor(entries[0], config, worker=worker)
+    conf = load_predictor(entries[1], config, worker=worker) if len(ids) == 2 else value
+    kind = "classification" if entries[0]["model_type"].endswith("classification") else "regression"
+    method = spec.get("confidence")
+
+    # which output column is the value, and its transform
+    if kind == "classification":
+        column, transform = "probability", None
+    elif "worker" in value:
+        column, transform = value["columns"][value.get("target_index", 0)], value.get("transform", "identity")
+    else:
+        column, transform = "prediction", value.get("transform", "identity")
+
+    # the confidence method must fit its model
+    if method not in CONFIDENCE_METHODS:
+        raise ValueError(f"unknown confidence method {method!r}; use one of {CONFIDENCE_METHODS}")
+    if method == "conf_recal" and not (conf.get("calibration") and hasattr(conf.get("model"), "estimators_")):
+        raise ValueError(f"conf_recal needs a forest with a calibration; model {ids[-1]} has none")
+    if method == "vote_margin" and (kind != "classification" or conf is not value):
+        raise ValueError("vote_margin needs a classifier that is also the value model")
+
+    info = {"key": key, "name": spec["name"], "unit": spec.get("unit", ""), "kind": kind,
+            "positive_class": spec.get("positive_class") if kind == "classification" else None,
+            "confidence": (config["api"].get("confidence_text") or {}).get(method) if method else None,
+            "version": " + ".join(f"id{e['id']} v{e['version']} ({e['date']})" for e in entries)}
+    return {"info": info, "value": value, "conf": conf, "method": method, "column": column, "transform": transform}
+
+
+def values(m, df, feats):
+    """ppty_predicted for df[_key, smiles] in df order: the value column in raw units (NaN = null)."""
+    preds = predict_frame(m["value"], df, feats).reindex(columns=["_key", m["column"]])
+    v = df[["_key"]].merge(preds, on="_key", how="left")[m["column"]].to_numpy(float)
+    return inverse_transform(v, m["transform"]) if m["transform"] else v
+
+
+def confidences(m, df, feats, value):
+    """ppty_confidence for df[_key, smiles] in df order; null wherever the value is null."""
+    if m["method"] == "conf_recal":
+        c = m["conf"]
+        cfeats = feats if c["featurize"] is m["value"]["featurize"] else c["featurize"](
+            pd.DataFrame({"compound": df["_key"], "smiles": df["smiles"]}))
+        X = align_features(cfeats, c["feature_cols"])
+        spread = pd.DataFrame({"_key": cfeats["compound"].to_numpy(),
+                               "conf": conf_recal(tree_std(c["model"], X), c["calibration"]) if len(X) else []})
+        conf = df[["_key"]].merge(spread, on="_key", how="left")["conf"].to_numpy(float)
+    elif m["method"] == "vote_margin":
+        conf = vote_margin(value)
+    else:
+        conf = np.full(len(df), np.nan)
+    return np.where(np.isnan(value), np.nan, conf)
+
+
+def score(m, smiles):
+    """ppty_predicted and ppty_confidence for a list of SMILES, featurized once, in input order."""
+    df = pd.DataFrame({"_key": np.arange(len(smiles)), "smiles": smiles})
+    feats = None if m["value"]["featurize"] is None else m["value"]["featurize"](
+        pd.DataFrame({"compound": df["_key"], "smiles": df["smiles"]}))
+    value = values(m, df, feats)
+    return value, confidences(m, df, feats, value)
+
+
+class Service:
+    """The served models, each loaded once, and the lock that serialises the predictions."""
+
+    def __init__(self, config):
+        api = config.get("api") or {}
+        self.max_batch = api.get("max_batch", 1000)
+        self.worker = ChempropWorker(config)
+        self.lock = threading.Lock()
+        self.models, self.errors = {}, {}
+        registry = Registry.from_config(config)
+        for key, spec in (api.get("models") or {}).items():
+            try:
+                self.models[key] = load_entry(key, spec, registry, config, self.worker)
+            except Exception as e:
+                self.errors[key] = f"{type(e).__name__}: {e}"
+                log.warning("%s not loaded: %s", key, self.errors[key])
+        log.info("serving %d models: %s", len(self.models), ", ".join(self.models))
+
+    def predict(self, key, mols):
+        """The request objects, each plus ppty_predicted and ppty_confidence, in order."""
+        if key in self.errors:
+            raise HTTPException(503, f"model not loaded: {self.errors[key]}")
+        if key not in self.models:
+            raise HTTPException(404, f"unknown model: {key}")
+        if len(mols) > self.max_batch:
+            raise HTTPException(413, f"too many molecules: {len(mols)} > {self.max_batch}")
+        if not mols:
+            return []
+
+        t = time.time()
+        try:
+            with self.lock:
+                value, conf = score(self.models[key], [m.mol_smi for m in mols])
+        except Exception as e:
+            log.error("%s n=%d failed: %s", key, len(mols), type(e).__name__)
+            raise HTTPException(500, f"prediction failed: {type(e).__name__}: {e}")
+        log.info("%s n=%d null=%d %.1fs", key, len(mols), int(np.isnan(value).sum()), time.time() - t)
+        return [{**m.model_dump(), "ppty_predicted": number(v), "ppty_confidence": number(c)}
+                for m, v, c in zip(mols, value, conf)]
+
+
+def create_app(config=None):
+    """The FastAPI app; its lifespan loads every model of `api.models` once (default: MLTrail's own config)."""
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.service = Service(config or default_config())
+        yield
+        app.state.service.worker.close()
+
+    app = FastAPI(title="ML_Hub_API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/models")
+    def models():
+        """The served models; answers from memory, so it never waits for a prediction."""
+        return [m["info"] for m in app.state.service.models.values()]
+
+    @app.post("/models/{key}/predict")
+    def predict(key: str, mols: list[Molecule]):
+        """The request array, each object plus ppty_predicted and ppty_confidence."""
+        return app.state.service.predict(key, mols)
+
+    return app
+
+
+app = create_app()

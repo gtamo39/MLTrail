@@ -144,7 +144,8 @@ def h237(df_, nBits_morgan=2048, nBits_ap=2048, radius=2, normalized=True, prefi
 
 
 # features_type -> built-in callable. Extend here to add a new standalone featurizer.
-BUILTIN_FEATURIZERS = {"MF_2048": morgan_2048, "H236": h236, "H237": h237}
+# smiles+DS: a chemprop model fed the DS_ columns of H237 that its deploy_meta.json lists.
+BUILTIN_FEATURIZERS = {"MF_2048": morgan_2048, "H236": h236, "H237": h237, "smiles+DS": h237}
 
 
 def get_featurizer(features_type, config):

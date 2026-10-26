@@ -13,12 +13,35 @@ training_sets_dir: /data2/MLTrail_vault/training_sets
 date_format: "%Y%m%d_%H%M%S"
 
 # chemprop prediction. chemprop is NOT a dependency of MLTrail's env, so registered chemprop
-# models are predicted by shelling out to a chemprop-env CLI. `cli` points at that executable;
-# `accelerator` (cpu|gpu|auto) is passed through — cpu is a safe default for small predict batches
-# and avoids contending with any training on the GPU.
+# models run in a worker process (mltrail/chemprop_worker.py) started with the chemprop env's
+# python. The worker loads each checkpoint once and runs on the CPU.
 chemprop:
-  cli: /home/gtamo/miniconda3/envs/chemprop/bin/chemprop
-  accelerator: cpu
+  python: /home/gtamo/miniconda3/envs/chemprop/bin/python
+  batch_size: 64        # molecules per forward pass; 64 = the chemprop CLI default
+
+# ML_Hub_API (mltrail/api.py): serves the models below as JSON to other services on this machine.
+# Host and port are set where uvicorn starts (ml-hub-api.service: 127.0.0.1:8060).
+# Each model: `name` + `unit` = the slider label; `value_id` = the MLTrail id that gives
+# ppty_predicted (raw units: the model's own transform is inverted); `confidence_id` (default:
+# value_id) + `confidence` (conf_recal | vote_margin | null) give ppty_confidence.
+# The ids are the ADME webapp's (ADME_ML config MLTRAIL_IDS + webapp.value_model + extra_models).
+# The API loads the latest version of each id at startup: restart it after a retrain.
+api:
+  max_batch: 1000       # molecules per request; a larger request gets 413
+  confidence_text:      # the GET /models `confidence` sentence of each method
+    conf_recal: "exp(-max(0, a + b*std) / rmse_cv), where std is the spread of the endpoint's random-forest trees and a, b, rmse_cv come from cross-validation residuals"
+    vote_margin: "|2p - 1|, the vote margin of the random forest: 0 when the trees split evenly, 1 when they all agree"
+  models:
+    solubility:  {name: Solubility,                          unit: uM,        value_id: 32, confidence_id: 20, confidence: conf_recal}
+    logd:        {name: logD7.4,                             unit: '',        value_id: 31, confidence_id: 21, confidence: conf_recal}
+    hlm:         {name: HLM CLint,                           unit: uL/min/mg, value_id: 28, confidence_id: 22, confidence: conf_recal}
+    mlm:         {name: MLM CLint,                           unit: uL/min/mg, value_id: 29, confidence_id: 23, confidence: conf_recal}
+    rlm:         {name: RLM CLint,                           unit: uL/min/mg, value_id: 30, confidence_id: 24, confidence: conf_recal}
+    caco2:       {name: Caco-2 Papp A-B,                     unit: 1e-6 cm/s, value_id: 33, confidence_id: 25, confidence: conf_recal}
+    mdck:        {name: MDCK-MDR1 Papp A-B,                  unit: 1e-6 cm/s, value_id: 34, confidence_id: 26, confidence: conf_recal}
+    mdck_inh:    {name: MDCK-MDR1 Papp A-B + P-gp inhibitor, unit: 1e-6 cm/s, value_id: 46, confidence_id: 36, confidence: conf_recal}
+    ppb:         {name: PPB fraction unbound,                unit: '%',       value_id: 27, confidence: conf_recal}
+    px_activity: {name: Px activity,                         unit: '',        value_id: 19, confidence: vote_margin, positive_class: '1 <= n_down <= 12'}
 
 # Featurizer resolution. By DEFAULT MLTrail uses its own built-in, standalone featurizers
 # (MF_2048, H236 — RDKit only, no external path). To OVERRIDE with an external module, uncomment

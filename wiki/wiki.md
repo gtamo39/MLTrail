@@ -7,6 +7,63 @@ MLTrail is a local, MLflow-lite **model registry / vault** for trained ML models
 REINVENT checkpoints, …). It registers models, versions them, and predicts properties on new datasets.
 Usable from the CLI (`mltrail --...`) and imported in notebooks (methods return DataFrames).
 
+## Status (2026-10-26) — ML_Hub_API built + tested; service not installed yet
+- **Built:** `mltrail/api.py` (FastAPI, `127.0.0.1:8060`, env `ML`, one uvicorn worker), the hub's
+  prediction API (spec `ADME_ML/docs/2026-10-21_ml-hub-api.md`, hub owner fchevillard; brief
+  `docs/handoff.md`). "ML_hub" = MLTrail. It lives **inside this repo** (deviation from spec step 1).
+  Report for the hub owner: `docs/2026-10-26_ml-hub-api-report.md`. Unit: `ml-hub-api.service`.
+- **Design:** `predict()` = `load_predictor` (load once) + `predict_frame` (featurize, align, predict);
+  the API calls the same two, so parity holds by construction. `load_model` returns the whole bundle
+  (`calibration`, `transform`, ...) and sets forests to `n_jobs=1` (fixed tree order). Shared
+  `mltrail/postprocess.py`: `inverse_transform`, `tree_std`, `conf_recal`, `vote_margin` (the ADME
+  webapp formulas, to be reused by its session). Per request: H237 once, value model, then the
+  confidence model; one lock serialises predictions; `/models` reads memory only.
+- **chemprop now runs in a worker** (`mltrail/chemprop_worker.py`, chemprop env, CPU, config
+  `chemprop.python` + `batch_size: 64`): loads each checkpoint once, JSON lines on stdin/stdout,
+  stderr to /dev/null, errors carry no SMILES. `predict()` uses a one-shot worker (about 6 s per call),
+  the API one long-lived worker. It replaced the CLI path (`chemprop_predict` is gone). `smiles+DS`
+  models get the `DS_` columns of `deploy_meta.json`; a SMILES with no atoms gets null.
+- **Logs:** the API mutes RDKit (`RDLogger.DisableLog`) and descriptastorus (level above CRITICAL —
+  `.disabled = True` does not hold: `dictConfig` in uvicorn sets `disabled = False` on every logger it
+  does not name). descriptastorus otherwise logs the failing SMILES (`DescriptorGenerator`, `applyFunc`).
+- **Verified on bizon (2026-10-26):** every "Done when" check of the spec except the systemd restart
+  (needs sudo): 1,000 public molecules 20.7-21.9 s per model (limit 60 s), repeat byte-identical,
+  `/models` max 0.098 s during a 1,000-molecule request, two parallel requests byte-identical (42.8 s
+  together), 0 SMILES / 0 mol_ids in the log, parity < 1e-6 on 20 public molecules for all 10 models.
+  RSS: API 5.1 GB + worker 1.0 GB, no GPU. Startup about 13 s.
+- **Tests:** 76 (`discover`, 1.9 s) + 4 live on the real vault (`MLTRAIL_LIVE_TESTS=1`, about 90 s).
+- **Open:** the hub owner installs the unit (sudo) and writes the hub-side client. The ADME session
+  switches its webapp to `mltrail.postprocess` (and may use the worker). MF_2048 keeps an empty SMILES
+  as an all-zero fingerprint, so an MF_2048 model in `api.models` would score `""` (H236/H237 drop it).
+
+## Decisions and findings (2026-10-22) — ML_Hub_API
+- **User decisions (2026-10-22):** `/models` lists 10 entries = the 9 ADME endpoints + Px id 19, with
+  **the same models as the ADME webapp** (ADME config `webapp.value_model`, `MLTRAIL_IDS`, `extra_models`):
+  value = chemprop for 8 (sol 32, logd 31, hlm 28, mlm 29, rlm 30, caco2 33, mdck 34, mdck_inh 46), RF for
+  ppb (27); confidence = RF `conf_recal` for all 9 (ids 20-27, 36), **rlm returned as is**; Px id 19
+  confidence = vote margin `|2p-1|`. Values in **raw units** through one shared inverse transform.
+- **Findings (2026-10-22):**
+  - Each ADME RF bundle stores `transform`, `unit` and `calibration {rmse_cv, recal_a, recal_b, label_std}`;
+    each chemprop `deploy_meta.json` stores `transform`, `unit`, `tasks`, `target_index` and 200
+    `descriptor_cols`. So the inverse transform can read the model, not a copy of the ADME config.
+  - RF regressors have `n_jobs=32`: `model.predict` adds the tree outputs in thread order, so 19/19 repeat
+    calls differed in the last bits (max 1.6e-15, synthetic input). MUST 9 needs a fixed tree order.
+  - chemprop in-process (chemprop env; the CLI's own `make_dataset` + `check_featurizer_matches_model`,
+    batch 64, CPU) = the CLI **bit for bit in float32**, and deterministic (public molecules, id 28). The
+    CLI's CSV round trip loses up to 8.6e-8 (float32 repr), about 2e-4 in raw clearance units, so the API
+    and `predict()` need **one** chemprop code path to pass the 1e-6 parity check.
+  - Timings, 1,000 public molecules, `OMP_NUM_THREADS=64`: h237 17.4 s; chemprop CLI 6.9 s per call
+    (start + load); chemprop in-process 0.4 s; RF forest 0.06 s (threaded), per-tree loop 0.2 s.
+  - chemprop env = chemprop 2.2.4, torch 2.13, rdkit 2023.09.6, sklearn 1.9.0, no fastapi: the API runs
+    in `ML`, chemprop stays in its own process. The webapp's chemprop calls use the CLI default
+    accelerator (`auto`, so GPU); MLTrail's config says `cpu`.
+  - `chemprop.utils.make_mol` raises an error whose message holds the SMILES: never log worker errors.
+  - (2026-10-26) Before the worker, `predict()` on a chemprop id (28-35, 46) **failed**: `RuntimeError:
+    mat1 and mat2 shapes cannot be multiplied (3x300 and 500x300)`. The model wants 300 graph + 200 DS_
+    inputs; the CLI path sent SMILES only. Fixed by the worker. The CLI writes float32 as its shortest
+    text (`2.4871` for 2.4870998859405518).
+  - With `n_jobs=1`, 10 repeat forest calls are bit-identical, and equal the webapp's per-tree mean bit for bit.
+
 ## Status (2026-08-12)
 - **New built-in featurizer `H237` = H236 + the descriptastorus RDKit2D block** (`featurizers.py:h237`,
   registered in `BUILTIN_FEATURIZERS`). `df[compound, smiles] -> df[compound, <4269 H236 cols>, DS_*]`
@@ -22,6 +79,8 @@ Usable from the CLI (`mltrail --...`) and imported in notebooks (methods return 
   H237, so models trained there were unpredictable through `registry.predict` until this existed.
 
 ## Status (2026-07-19)
+- *(Superseded 2026-10-26: the CLI path below is replaced by the chemprop worker, see the top. Ids 15
+  and 16 are no longer in the vault; the ADME chemprop models are now ids 28-35 and 46.)*
 - **chemprop backend: built + tested (prediction now real, no longer a stub).** Registered chemprop
   models predict through the same `registry.predict(...)` / `--predict` path as sklearn. Design: chemprop
   is **not** loaded in-process (its Python inference API is version-fragile and it may be absent in the
@@ -62,20 +121,26 @@ Usable from the CLI (`mltrail --...`) and imported in notebooks (methods return 
 ## How to run
 - Notebook/CLI need `PYTHONPATH=/home/gtamo/MLTrail` + the `ML` env python, OR `pip install -e . --no-deps` into `ML` (gives the `mltrail` command).
 - Tests: from the repo root, `PYTHONPATH=/home/gtamo/MLTrail python -m unittest discover -s tests` (runs in the `ML` env; or `python tests/test_registry.py` for one module).
+  Live vault checks (API parity + worker vs CLI, about 90 s): add `MLTRAIL_LIVE_TESTS=1` and run `tests/test_api_live.py`.
+- API by hand: `OMP_NUM_THREADS=64 /home/gtamo/miniconda3/envs/ML/bin/uvicorn mltrail.api:app --host 127.0.0.1 --port 8060 --workers 1` from the repo root (the unit `ml-hub-api.service` does the same).
+- Always set `OMP_NUM_THREADS=64` on bizon (256 cores > the OpenBLAS cap of 128: numpy/sklearn crash).
 
 ## Environment
 - **Home env = `ML`** (conda, py3.12): has pandas, numpy, pyyaml, sklearn, rdkit, joblib, openpyxl. **Missing `pytest`** (user to install when we add tests).
 - `reinvent` env (py3.10) has chemprop + reinvent + pytest (different interpreter).
-- **chemprop prediction** shells out to a chemprop CLI (config `chemprop.cli`; default points at the
-  ADME `chemprop` env's binary, `accelerator: cpu`). mltrail is also installed **editable in the
-  `chemprop` env**, so register+predict can run entirely there too (`chemprop` on PATH). Works from
-  either env — no in-process `import chemprop` (its inference API is version-fragile).
+- **chemprop prediction** (2026-10-26) runs in `mltrail/chemprop_worker.py`, started with the
+  `chemprop` env's python (config `chemprop.python`; chemprop 2.2.4, rdkit 2023.09.6). No `import
+  chemprop` in `ML`. The worker reuses the chemprop CLI's own functions, so a chemprop upgrade can
+  break it: re-run the live test (worker == CLI) after one.
+- `ML` also has fastapi 0.141.1, uvicorn 0.52.4, pydantic 2.13.4 (the API; no telemetry). No `httpx`,
+  so the API tests start uvicorn in a thread and call it with `urllib`.
 - **Never install to `base`.** Run MLTrail with `PYTHONPATH=/home/gtamo/MLTrail /home/gtamo/miniconda3/envs/ML/bin/python`.
 
 ## Locked design decisions
 - Tool name: **`mltrail`** everywhere.
 - **`framework`** is a mandatory field (sklearn/chemprop/reinvent/…), separate from `model_type` (the ML task). model_type drives output formatting; framework drives load/predict dispatch.
-- **chemprop dispatch (2026-07-19)**: not loaded in-process — `predict.py` routes `framework=='chemprop'` to `backends.chemprop_predict`, which shells to the chemprop CLI (config `chemprop.cli`/`accelerator`). No featurizer runs (`features_type: smiles`; the D-MPNN builds its own graph from SMILES); a model **dir** resolves to its exported `best*.pt` via `resolve_checkpoint`. New version field **`target_columns`** names the multitask output columns; unparseable SMILES → null rows (same contract as the tabular path).
+- **chemprop dispatch (2026-10-26, was the CLI since 2026-07-19)**: `load_predictor` loads the checkpoint into a `backends.ChempropWorker` (one process in the chemprop env; `predict()` opens one per call, the API keeps one). `features_type: smiles` → SMILES only; `smiles+DS` → H237 runs first and its `DS_` columns from `deploy_meta.json` go along. A model **dir** resolves to its exported `best*.pt` via `resolve_checkpoint`. Version field **`target_columns`** names the multitask output columns; unparseable or empty SMILES → null rows (same contract as the tabular path).
+- **One code path for predict() and the API** (2026-10-26): the API calls `load_predictor` + `predict_frame`, never its own copy, so the spec's parity holds by construction.
 - **Versioning**: registry keyed by integer `id`; each model holds `versions[]`.
   - `--add` (no id) → new model, auto id, v1.
   - `--add --id` → **new version**; identity fields immutable (error on change); version fields NOT inherited; missing `metrics` → `"N/A"` + warning (fixable later via `--overwrite`).
@@ -105,7 +170,7 @@ Usable from the CLI (`mltrail --...`) and imported in notebooks (methods return 
 - **`--list` / `reg.list()` columns (2026-08-18):** `id, date, experiment_name, experiment_measure, comment` (latest version's `comment`, blank if none). The CLI table clips each cell to 60 chars with `…` for readability (display only; `reg.list()` returns full text, `--details` shows the whole comment). Same clipping applies to `--search`.
 
 ## Featurizers (features_type → callable)
-**Built-in and standalone by default** — vendored verbatim into `mltrail/featurizers.py` (RDKit only), so no external path is needed. `BUILTIN_FEATURIZERS = {"MF_2048": morgan_2048, "H236": h236, "H237": h237}`. `get_featurizer` resolves built-ins unless the config's `featurizers` section names a `module` that maps the type (then that external module **overrides** — the original parity-with-training escape hatch). Contract: `df[compound, smiles] → df[compound, <feature cols>]`.
+**Built-in and standalone by default** — vendored verbatim into `mltrail/featurizers.py` (RDKit only), so no external path is needed. `BUILTIN_FEATURIZERS = {"MF_2048": morgan_2048, "H236": h236, "H237": h237, "smiles+DS": h237}` (`smiles+DS` = a chemprop model that takes the H237 `DS_` block, 2026-10-26). `get_featurizer` resolves built-ins unless the config's `featurizers` section names a `module` that maps the type (then that external module **overrides** — the original parity-with-training escape hatch). Contract: `df[compound, smiles] → df[compound, <feature cols>]`.
 Vendored from **`/home/gtamo/Scripts/Rdkit_tools.py`** (`get_MF_bits_from_df` / `compute_H236_features` / `compute_H237_features`); a parity test (`tests/test_featurizers.py`) asserts built-in == external bit-for-bit and guards RDKit-version drift.
 - **`MF_2048`** = `morgan_2048(df, nBits=2048, radius=2)` → `compound | F0..F2047` (Morgan/ECFP4, int8; `GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)`).
 - **`H236`** = `h236(df)` → **4269 features**: `F0..F2047` (Morgan) + `Hba,Hbd,MW,TPSA,LogP,NRB` (6 physchem) + `MACCS_0..166` (167) + `AP_0..AP2047` (hashed AtomPair). The H236 *model* uses a >2%-prevalence subset selected by `_build_feature_columns(mf, 'multi_fp_champion', 0.02)` in `MS_ML/python/compute_R2_for_all_genes.py`; the featurizer returns the full universe and the model's stored `feature_cols` selects the subset.
@@ -118,9 +183,11 @@ Vendored from **`/home/gtamo/Scripts/Rdkit_tools.py`** (`get_MF_bits_from_df` / 
 MS_ML production sklearn models are saved as a **dict**, not a bare estimator:
 `joblib.dump({'model': est, 'feature_cols': [...], 'features': 'H236', 'sklearn_ver': ...})`.
 Backend must: load dict → take `model` + `feature_cols` → featurize to the universe → **reindex to `feature_cols` (order matters, missing bits → 0)** → predict. Bare estimators (no dict) are also supported (no reindex).
+Since 2026-10-26 `load_model` returns the whole bundle as a dict (`model`, `feature_cols`, plus extras: the ADME RF bundles carry `endpoint`, `transform`, `unit`, `calibration`, `n_train`; Px bundles carry `task`, `positive`, `class_counts`) and sets a forest to `n_jobs=1`.
 
 ## Config (config/config.yaml)
 `registry_path`, `trained_models_dir`, `training_sets_dir`, `date_format`, and an **optional** `featurizers: {path, module, map}` (omitted by default → built-in featurizers; present → external override).
+`chemprop: {python, batch_size}` (2026-10-26; replaced `cli`/`accelerator`). `api: {max_batch, confidence_text, models}`: per key `name`, `unit`, `value_id`, `confidence_id` (default value_id), `confidence` (conf_recal | vote_margin | null), `positive_class`. Host and port live in the unit's `ExecStart`, not in the config.
 CLI config resolution (2026-07-14): `--config <path>` → MLTrail's **package-relative** `config/config.yaml`
 (`Path(__file__).parent.parent/config/config.yaml` in `cli._resolve_config`, so the same vault resolves
 from any CWD — not the CWD's own `config.yaml`) → built-in defaults.
@@ -129,5 +196,5 @@ from any CWD — not the CWD's own `config.yaml`) → built-in defaults.
 `training_sets_dir/<model_id>/<timestamp>_<idx>.parquet` — one chunk per save, holding only rows new vs. all prior chunks. Dedup key defaults to the full row; `dedup_on=[cols]` (e.g. `["smiles"]`) dedups by identity instead. Scope is per-model (accumulates across versions). `--save-trainset --id N --dataset f [--dedup_on smiles]`; API: `reg.save_training_set(id, df_or_path)` / `reg.load_training_set(id)`. Model entry gains a `training_set_dir` key (surfaced by `--details`).
 
 ## Repo layout
-`mltrail/`: `__init__` (exposes Registry, load_config, predict), `config`, `schema`, `registry`, `readers`, `featurizers`, `backends`, `predict`, `training_sets`, `cli`.
-`config/config.yaml` · `vignettes/demo.ipynb` · `tests/` · `wiki/` · `data/specs.txt` (vault `data/registry.json` + `data/training_sets/` gitignored).
+`mltrail/`: `__init__` (exposes Registry, load_config, predict), `config`, `schema`, `registry`, `readers`, `featurizers`, `backends`, `predict`, `training_sets`, `cli`, `api` (ML_Hub_API), `postprocess` (raw units + confidence), `chemprop_worker` (runs in the chemprop env, never imported by mltrail).
+`config/config.yaml` · `vignettes/demo.ipynb` · `tests/` · `wiki/` · `docs/` (handoff + API report) · `ml-hub-api.service` · `data/specs.txt` (vault `data/registry.json` + `data/training_sets/` gitignored). The live vault is `/data2/MLTrail_vault` (a separate mount).

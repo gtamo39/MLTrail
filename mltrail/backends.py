@@ -2,22 +2,26 @@
 
 sklearn is fully supported, including the ``{'model', 'feature_cols', ...}`` dict format
 used by the H236 production models. chemprop models are stored as a checkpoint directory and
-predicted by shelling out to a chemprop-env CLI (chemprop is not a dependency of MLTrail's own
-env) — see ``chemprop_predict``. Generative models never reach a backend — blocked in `predict`.
+predicted by a worker process in the chemprop env (chemprop is not a dependency of MLTrail's own
+env) — see ``ChempropWorker``. Generative models never reach a backend — blocked in `predict`.
 """
+import json
 import shutil
 import subprocess
-import tempfile
+import sys
 from pathlib import Path
 
 import joblib
-import pandas as pd
+import numpy as np
 
 # Frameworks whose artifacts are joblib-serialized estimators (optionally wrapped in a dict).
 JOBLIB_FRAMEWORKS = {"sklearn", "xgboost", "lightgbm"}
 
 # chemprop checkpoint patterns, most-preferred first (the exported `best.pt` over raw lightning ckpts).
 CHEMPROP_CKPT_GLOBS = ("**/best*.pt", "**/*.pt", "**/best*.ckpt", "**/*.ckpt")
+
+# the script ChempropWorker runs with the chemprop env's python
+CHEMPROP_WORKER = Path(__file__).with_name("chemprop_worker.py")
 
 
 def save_model(model, dest_dir, model_id, version):
@@ -49,21 +53,24 @@ def save_model(model, dest_dir, model_id, version):
 
 
 def load_model(framework, model_path):
-    """Load a model artifact. Returns (estimator, feature_cols) where feature_cols is None
-    for a bare estimator, or the trained column order for a `{'model', 'feature_cols'}` dict.
+    """Load a model artifact into a dict: `model`, `feature_cols` and the bundle's other keys.
+
+    A ``{'model', 'feature_cols', ...}`` bundle keeps every key (e.g. `calibration`, `transform`);
+    a bare estimator gets ``feature_cols=None``. A forest is set to ``n_jobs=1``, so it adds its
+    trees in one fixed order and a repeat call gives the same bits. chemprop models are not
+    loaded here: `ChempropWorker` loads them in the chemprop env.
     """
     if framework in JOBLIB_FRAMEWORKS:
         obj = joblib.load(model_path)
-        if isinstance(obj, dict) and "model" in obj:
-            return obj["model"], obj.get("feature_cols")
-        return obj, None
+        bundle = dict(obj) if isinstance(obj, dict) and "model" in obj else {"model": obj}
+        bundle.setdefault("feature_cols", None)
+
+        # add the trees in a fixed order
+        if hasattr(bundle["model"], "estimators_") and hasattr(bundle["model"], "n_jobs"):
+            bundle["model"].n_jobs = 1
+        return bundle
     if framework == "chemprop":
-        # chemprop is not loaded in-process (its Python inference API is version-fragile and it may
-        # not be importable in the caller's env). predict.py routes chemprop through chemprop_predict,
-        # which shells out to the chemprop CLI — load_model is never called for it.
-        raise NotImplementedError(
-            "chemprop models are predicted via the CLI (backends.chemprop_predict), not load_model"
-        )
+        raise NotImplementedError("chemprop models are loaded by ChempropWorker, not load_model")
     raise ValueError(f"unknown framework {framework!r}")
 
 
@@ -83,32 +90,67 @@ def resolve_checkpoint(model_path):
     raise FileNotFoundError(f"no chemprop checkpoint (.pt/.ckpt) found under {p}")
 
 
-def chemprop_predict(model_path, smiles, config, target_columns=None):
-    """Predict with a chemprop model by shelling out to the chemprop CLI; return a DataFrame.
+class ChempropWorker:
+    """A process in the chemprop env that loads each checkpoint once and predicts on request.
 
-    Writes the SMILES to a temp CSV, runs ``chemprop predict`` with the resolved checkpoint, and
-    reads the predictions back (one column per target). `config['chemprop']` supplies the CLI path
-    (``cli``, default ``chemprop`` on PATH) and optional ``accelerator`` (cpu|gpu|auto). Output
-    columns are renamed to `target_columns` when their count matches. Row order is preserved.
+    It runs ``chemprop_worker.py`` with ``config['chemprop']['python']`` (default: this
+    interpreter) and ``batch_size`` (default 64, the chemprop CLI default), and talks one JSON
+    line per request over stdin/stdout. The process starts on the first `load` and stops on
+    `close`, or at the end of a ``with`` block. Not thread-safe: the caller serialises calls.
+    A failure raises RuntimeError, and its message never holds a SMILES.
     """
-    cp_cfg = config.get("chemprop") or {}
-    cli = cp_cfg.get("cli") or "chemprop"
-    checkpoint = resolve_checkpoint(model_path)
-    with tempfile.TemporaryDirectory() as tmp:
-        test_in, preds_out = Path(tmp) / "in.csv", Path(tmp) / "out.csv"
-        pd.DataFrame({"smiles": list(smiles)}).to_csv(test_in, index=False)
-        cmd = [cli, "predict", "-i", str(test_in), "-s", "smiles",
-               "--model-path", str(checkpoint), "--preds-path", str(preds_out)]
-        if cp_cfg.get("accelerator"):
-            cmd += ["--accelerator", str(cp_cfg["accelerator"])]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0 or not preds_out.exists():
-            raise RuntimeError(f"chemprop predict failed (exit {proc.returncode}):\n{proc.stderr[-2000:]}")
-        out = pd.read_csv(preds_out)
-    preds = out.drop(columns=[c for c in ("smiles",) if c in out.columns]).reset_index(drop=True)
-    if target_columns and len(target_columns) == preds.shape[1]:
-        preds.columns = list(target_columns)
-    return preds
+
+    def __init__(self, config):
+        self.cfg = config.get("chemprop") or {}
+        self.proc = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def call(self, request):
+        """Send one request to the worker (started on first use) and return its reply dict."""
+        if self.proc is None:
+            cmd = [self.cfg.get("python") or sys.executable, str(CHEMPROP_WORKER),
+                   str(self.cfg.get("batch_size", 64))]
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True)
+        try:
+            self.proc.stdin.write(json.dumps(request) + "\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        except BrokenPipeError:
+            line = ""
+        if not line:
+            raise RuntimeError(f"chemprop worker stopped (exit code {self.proc.poll()}); "
+                               "check `chemprop.python` in the config")
+        reply = json.loads(line)
+        if "error" in reply:
+            raise RuntimeError(f"chemprop worker: {reply['error']}")
+        return reply
+
+    def load(self, checkpoint):
+        """Load a checkpoint file once; return the model's output column names."""
+        return self.call({"op": "load", "path": str(checkpoint)})["columns"]
+
+    def predict(self, checkpoint, smiles, x_d=None):
+        """Predict with a loaded checkpoint.
+
+        `x_d` holds one row of extra descriptors per SMILES (None for a SMILES-only model).
+        Returns one list of task values per SMILES, or None where chemprop cannot read it.
+        """
+        return self.call({"op": "predict", "path": str(checkpoint), "smiles": [str(s) for s in smiles],
+                          "x_d": None if x_d is None else np.asarray(x_d, dtype=float).tolist()})["preds"]
+
+    def close(self):
+        """Stop the process: it exits at the end of its input."""
+        if self.proc is not None:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=60)
+            self.proc.stdout.close()
+            self.proc = None
 
 
 def align_features(feat_df, feature_cols):

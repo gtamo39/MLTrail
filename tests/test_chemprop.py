@@ -1,66 +1,70 @@
-"""chemprop backend + end-to-end predict tests. The chemprop CLI is MOCKED (no GPU / real model /
-chemprop env needed): a fake subprocess reads the input SMILES CSV and writes a preds CSV with one
-column per target, so the whole register -> predict path is exercised deterministically.
+"""chemprop backend + end-to-end predict tests. The chemprop worker is MOCKED (no chemprop env /
+real model needed): a fake `ChempropWorker.call` answers load and predict requests the way the
+worker does, so the whole register -> predict path is exercised deterministically.
 
 Run from the repo root:
     python -m unittest discover -s tests
 or:
     python tests/test_chemprop.py
 """
-import os, sys, subprocess, tempfile, unittest
+import os, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # so `import helpers` resolves
 
-import pandas as pd
-
 import helpers
 from mltrail import Registry
-from mltrail.backends import chemprop_predict, resolve_checkpoint
+from mltrail.backends import ChempropWorker, resolve_checkpoint
+from mltrail.featurizers import get_featurizer
 
 TARGETS = ["hlm", "mlm", "rlm"]
+REQUESTS = []   # every request the fake worker received, in order
+_CACHE = {}
 
 
-def _fake_chemprop_cli(targets=TARGETS):
-    """A subprocess.run stand-in for `chemprop predict`: reads `-i` SMILES, writes `--preds-path`
-    with one deterministic column per target (value = row index), preserving row order/count."""
-    def run(cmd, capture_output=True, text=True):
-        args = {cmd[i]: cmd[i + 1] for i in range(len(cmd) - 1)}
-        smi = pd.read_csv(args["-i"])["smiles"]
-        out = pd.DataFrame({"smiles": smi.values})
-        for j, t in enumerate(targets):
-            out[t] = [float(i + j) for i in range(len(smi))]      # distinct per target/row
-        out.to_csv(args["--preds-path"], index=False)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-    return run
+def _ds_columns(n=3):
+    """The first n DS_ column names of H237, or None when descriptastorus is missing."""
+    try:
+        feats = get_featurizer("H237", {})(helpers.public_train_df())
+    except ImportError:
+        return None
+    return [c for c in feats.columns if c.startswith("DS_")][:n]
 
 
 def _build():
+    """Register a SMILES-only and a smiles+DS chemprop model, and predict both once with the fake worker."""
+    if "built" in _CACHE:
+        return _CACHE["built"]
     tmp = Path(tempfile.mkdtemp())
     config = helpers.make_config(tmp)
     reg = Registry.from_config(config)
+    csv = helpers.write_csv(tmp)   # P1..P4, one INVALID SMILES
+    dcols = _ds_columns()
 
-    # a stand-in chemprop model dir: resolve_checkpoint only needs a best*.pt to exist (CLI is mocked)
-    model_dir = tmp / "clearance"; (model_dir / "model_0" / "checkpoints").mkdir(parents=True)
-    (model_dir / "model_0" / "best.pt").write_bytes(b"stub")
-    (model_dir / "model_0" / "checkpoints" / "last.ckpt").write_bytes(b"stub")
-
+    model_dir = helpers.chemprop_dir(tmp, "clearance")
     mid = helpers.register(reg, str(model_dir), model_type="multitask_regression",
                            framework="chemprop", features_type="smiles",
                            experiment_name="adme_mt_clearance", target_columns=TARGETS)
-    csv = helpers.write_csv(tmp)   # P1..P4, one INVALID SMILES
-    orig = subprocess.run
-    subprocess.run = _fake_chemprop_cli()
+    ds_mid = None if dcols is None else helpers.register(
+        reg, str(helpers.chemprop_dir(tmp, "clearance_ds", {"descriptor_cols": dcols, "target_index": 1})),
+        model_type="multitask_regression", framework="chemprop", features_type="smiles+DS",
+        experiment_name="adme_mt_clearance_ds", target_columns=TARGETS)
+
+    orig, ChempropWorker.call = ChempropWorker.call, helpers.fake_chemprop_call(REQUESTS)
     try:
         preds = reg.predict(mid, csv, smiles_column="smi", compound_id="cid")
+        n_plain = len(REQUESTS)
+        preds_ds = None if ds_mid is None else reg.predict(ds_mid, csv, smiles_column="smi", compound_id="cid")
     finally:
-        subprocess.run = orig
-    return dict(reg=reg, mid=mid, model_dir=model_dir, preds=preds, config=config)
+        ChempropWorker.call = orig
+    _CACHE["built"] = dict(reg=reg, mid=mid, model_dir=model_dir, preds=preds, preds_ds=preds_ds,
+                           dcols=dcols, requests=REQUESTS[:n_plain], requests_ds=REQUESTS[n_plain:])
+    return _CACHE["built"]
 
 
 class TestChempropBackend(unittest.TestCase):
-    """resolve_checkpoint + chemprop_predict (mocked CLI)."""
+    """resolve_checkpoint + the requests the worker gets."""
 
     @classmethod
     def setUpClass(cls):
@@ -85,28 +89,25 @@ class TestChempropBackend(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             resolve_checkpoint(empty)
 
-    def test_chemprop_predict_renames_to_targets(self):
-        """chemprop_predict returns one column per target, renamed to target_columns."""
-        subprocess.run, orig = _fake_chemprop_cli(), subprocess.run
-        try:
-            out = chemprop_predict(str(self.b["model_dir"]), ["CCO", "c1ccccc1"],
-                                   self.b["config"], target_columns=TARGETS)
-        finally:
-            subprocess.run = orig
-        # columns are the endpoint names, one row per input SMILES
-        self.assertEqual(list(out.columns), TARGETS)
-        self.assertEqual(len(out), 2)
+    def test_worker_gets_load_then_predict(self):
+        """predict() loads the vault copy's best.pt once, then sends every SMILES of the file with no descriptors."""
+        load, pred = self.b["requests"]
+        best = str(resolve_checkpoint(self.b["reg"].details(self.b["mid"])["model_path"]))
+        # one load of the exported checkpoint, then one predict on the same checkpoint
+        self.assertEqual((load["op"], load["path"], pred["op"], pred["path"]), ("load", best, "predict", best))
+        # a SMILES-only model sends all 4 rows (the worker nulls the bad one) and no x_d
+        self.assertEqual((len(pred["smiles"]), pred["x_d"]), (4, None))
 
 
 class TestChempropPredict(unittest.TestCase):
-    """End-to-end registry.predict for a chemprop multitask model (mocked CLI)."""
+    """End-to-end registry.predict for chemprop multitask models (mocked worker)."""
 
     @classmethod
     def setUpClass(cls):
         cls.b = _build()
 
     def test_output_schema_multitask(self):
-        """Output is smiles, compound, then one column per target endpoint."""
+        """Output is smiles, compound, then one column per target endpoint (renamed from the worker's)."""
         out = self.b["preds"]
         # spec order: identifiers first, then every target column
         self.assertEqual(list(out.columns), ["smiles", "compound", *TARGETS])
@@ -127,6 +128,16 @@ class TestChempropPredict(unittest.TestCase):
         out = self.b["preds"].dropna(subset=TARGETS)
         # the three endpoint columns are not all identical
         self.assertFalse((out["hlm"] == out["rlm"]).all())
+
+    def test_descriptor_columns_sent(self):
+        """A smiles+DS model sends the 3 featurized rows with their deploy_meta DS_ columns, and nulls the bad row."""
+        if self.b["preds_ds"] is None:
+            self.skipTest("descriptastorus not installed")
+        pred = self.b["requests_ds"][-1]
+        # H237 drops the bad SMILES before the worker: 3 rows, one x_d row each, one value per DS_ column
+        self.assertEqual((len(pred["smiles"]), len(pred["x_d"]), len(pred["x_d"][0])), (3, 3, len(self.b["dcols"])))
+        # the bad row still comes back, with nulls
+        self.assertEqual(int(self.b["preds_ds"][TARGETS].isna().all(axis=1).sum()), 1)
 
 
 if __name__ == "__main__":

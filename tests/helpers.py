@@ -4,6 +4,8 @@ Imported by the test modules (tests/ is placed on sys.path by each test file). P
 config factory, a fresh Registry, and builders for the {'model','feature_cols',...} dict
 artifacts MLTrail loads — so tests never touch project data.
 """
+import json
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -67,11 +69,12 @@ def public_train_df():
 
 
 def train_artifact(config, tmp_dir, name, task="regression", features_type="MF_2048",
-                   feature_subset=None, seed=0):
+                   feature_subset=None, seed=0, **extras):
     """Train a tiny model on public molecules; dump it as a {'model','feature_cols'} artifact.
 
     Returns the artifact path. `feature_subset` (used for H236) stores only a subset of the
     feature columns, to exercise the predict-time reindex/alignment against the full universe.
+    `extras` (e.g. `calibration`, `transform`) are stored in the bundle as they are.
     """
     feats = get_featurizer(features_type, config)(public_train_df()).drop(columns="compound")
     X = feats[feature_subset] if feature_subset is not None else feats
@@ -82,7 +85,7 @@ def train_artifact(config, tmp_dir, name, task="regression", features_type="MF_2
         estimator, y = RandomForestRegressor(n_estimators=8, random_state=0), np.random.rand(len(X))
     estimator.fit(X, y)
     path = tmp_dir / f"{name}.joblib"
-    joblib.dump({"model": estimator, "feature_cols": list(X.columns), "features": features_type}, path)
+    joblib.dump({"model": estimator, "feature_cols": list(X.columns), "features": features_type, **extras}, path)
     return str(path)
 
 
@@ -105,3 +108,31 @@ def write_sdf(tmp_dir):
         writer.write(mol)
     writer.close()
     return str(path)
+
+
+def chemprop_dir(root, name, meta=None):
+    """A stand-in chemprop model dir: a best.pt + a raw .ckpt (resolve_checkpoint picks the .pt),
+    and `meta` as its deploy_meta.json when given. Only for a mocked worker."""
+    d = root / name
+    (d / "model_0" / "checkpoints").mkdir(parents=True)
+    (d / "model_0" / "best.pt").write_bytes(b"stub")
+    (d / "model_0" / "checkpoints" / "last.ckpt").write_bytes(b"stub")
+    if meta:
+        (d / "deploy_meta.json").write_text(json.dumps(meta))
+    return d
+
+
+def fake_chemprop_call(requests):
+    """A stand-in for ChempropWorker.call that keeps each request in `requests`. load gives 3 task
+    columns; predict gives row i, task j the value i + j, or None for a SMILES with no atoms (as the
+    real worker does)."""
+    from rdkit import Chem
+
+    def call(self, request):
+        requests.append(request)
+        if request["op"] == "load":
+            return {"columns": ["t0", "t1", "t2"]}
+        mols = [Chem.MolFromSmiles(s) for s in request["smiles"]]
+        return {"preds": [[float(i + j) for j in range(3)] if m is not None and m.GetNumAtoms() else None
+                          for i, m in enumerate(mols)]}
+    return call
