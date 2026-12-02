@@ -290,8 +290,8 @@ class TestPredict(unittest.TestCase):
         # no structure, no id, no descriptastorus message
         for s in [m["mol_smi"] for m in SECRET] + ["secret_id_7", "CCO_DS_MARKER"]:
             self.assertNotIn(s, text)
-        # the request line: key, molecules, nulls
-        self.assertIn("mltrail.api reg n=3 null=2", text)
+        # the request line: key, the model version that answered, molecules, nulls
+        self.assertRegex(text, r"mltrail\.api reg id\d+v\d+ n=3 null=2")
 
 
 if __name__ == "__main__":

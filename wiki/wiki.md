@@ -7,7 +7,103 @@ MLTrail is a local, MLflow-lite **model registry / vault** for trained ML models
 REINVENT checkpoints, …). It registers models, versions them, and predicts properties on new datasets.
 Usable from the CLI (`mltrail --...`) and imported in notebooks (methods return DataFrames).
 
-## Status (2026-10-26) — ML_Hub_API built + tested; service not installed yet
+## Status (2026-12-02) — the API loads a new model version without a restart
+- **How it works.** `Service.refresh()` stats `registry.json`; when the mtime or the size moved, it
+  compares each served key's `(id, version)` stamp with the registry and loads only the entries that
+  changed. `api.reload_seconds: 30` runs it in a daemon thread; `POST /reload` runs it at once and
+  answers the keys it loaded plus every key's version.
+- **No request waits.** The load runs outside the prediction lock, and the swap rebinds the whole
+  `models` dict — a reader never sees it change, and a running request finishes on the entry it
+  started with. One forest loads in 0.04 s (35 MB, 200 trees) to 1.24 s (147 MB, 1000 trees).
+- **A load that fails keeps the running model.** The reason goes to `errors` and to the log, and the
+  old entry keeps answering. `refresh` returns early while the file mark is unchanged, so a broken
+  version is retried only when the registry changes again — no warning loop.
+- **The old chemprop checkpoint is freed.** `chemprop_worker.py` learned `op: drop`, and `refresh`
+  drops every checkpoint no entry holds. Without it the worker would keep one copy per retrain.
+- **Each request line names the model that answered**: `mltrail.api epsa id49v1 n=3 null=0 0.4s`.
+- **CAUTION: a new KEY still needs a restart.** `api.models` is read only at start.
+- **Verified.** 6 tests in `tests/test_api_reload.py` (no change, a newer version, a version that
+  cannot load, the chemprop drop, the watcher thread, `POST /reload`); 92 tests pass. End to end on
+  the real vault: a second instance on port 8061, pointed at a COPY of `registry.json`, loaded all 13
+  models, then picked up a fake id 49 v2 within 5 s — no restart, and the vault untouched.
+- **The 3 Px models moved under us (2026-12-02 07:41).** ids 18, 19 and 47 are now **v2**
+  ("H237; BMS out; contaminants + fbx_independent out (DROP_CM2RM); rebuild 2026-12-02"), with
+  roc_auc 0.714 / 0.641 / 0.795 (v1: 0.681 / 0.645 / 0.805). The cohort definitions do not change, so
+  the `positive_class` strings stay as they are. The probe loaded all three v2 bundles without error.
+  The live service still answers with v1, because it has not restarted since.
+
+## Status (2026-12-02) — ePSA joins the API, and the Px keys get their project names
+- **New vault model.** `adme_epsa_h237` is **id 49 v1** (20261202_055538): sklearn random forest on
+  H237, `single_task_regression`, unit `ePSA A^2`, transform `identity`, 397 training rows,
+  rmse_cv 7.63, r2_cv 0.908, rho_cv 0.951. The ADME session deployed it from `config/config_epsa.yaml`.
+- **Served as the key `epsa`.** `api.models` of `config/config.yaml` now holds
+  `{name: ePSA, unit: 'A^2', value_id: 49, confidence: conf_recal}`. The bundle carries its own
+  `transform` and `calibration`, so the entry needs **no `confidence_id`** — the same shape as `ppb`.
+  Checked outside the service with `load_entry` + `score`: 2 public molecules give a value and a
+  confidence, and a SMILES that RDKit cannot read gives null on both.
+- **CAUTION: the API reads `api.models` only at start.** A new key needs
+  `sudo systemctl restart ml-hub-api` (about 15 s). That restart is still open.
+- **CAUTION: the served confidence is the std-only line.** Model 49 also carries
+  `conf_terms: ['d_train']` and `conf_coefs` (3 coefficients on uq_std + the Tanimoto distance to the
+  training rows; `DEPLOY.confidence_terms` in the ADME config). `mltrail.postprocess.conf_recal` uses
+  `recal_a + recal_b*std` only, as for every other served model. So the API confidence differs from a
+  webapp that reads `conf_coefs`. The value is unaffected.
+- **Notebook.** The section **Predict through the ML_Hub_API** of `vignettes/demo.ipynb` prints the
+  served keys first, and `KEY` defaults to `"epsa"`. `nb_edit.py apply` wrote the two cells by id
+  (10a5a2d6 markdown, ea58d41e code) — the id problem of 2026-12-02 is gone.
+- **The 3 Px classifiers are served, under their project names** (user's choice, 2026-12-02):
+  `px_whispers` = id 19 (`Px_activity_1_12_rf_H237`), `px_music` = id 18
+  (`Px_activity_non_silent_rf_H237`), `px_high` = id 47 (`Px_activity_high_25`). All three are sklearn
+  `single_task_classification` on H237, so each is its own confidence model with `vote_margin`.
+  CAUTION: **the key `px_activity` is gone.** The hub must call `px_whispers`.
+- **The `positive_class` strings come from the training code** (`MS_ML/python/MS_build_ML.py`):
+  `1 <= ndown <= 12` (whispers), `ndown > 0` (music), `ndown > 25` (high). The old API string said
+  `n_down`; the config now says `ndown`, as the source does. `MS_ML/config/config.yaml` holds the same
+  3 model names, and names the Whispers library after the 1-12 model.
+- **Checked outside the service** with `load_entry` + `score`: each Px key gives a probability and a
+  `vote_margin` confidence for 2 public molecules, and null for a SMILES that RDKit cannot read.
+  The vote margins equal |2p - 1| on those rows.
+- **The API serves 13 models after the restart** (10 before): 9 ADME + epsa + 3 Px.
+- **Open, in the ADME repo:** `MLTRAIL_IDS.rf.epsa` of `config/config_epsa.yaml` is still `null`;
+  the deploy prints the id to paste back, and id 49 is that id.
+
+## Status (2026-11-23) — ML_Hub_API runs as a systemd service
+- **Live.** The user ran the sudo install, so `/etc/systemd/system/ml-hub-api.service` is **enabled**
+  (it starts again after a reboot) and active since 15:21:52 EST. The main process runs as gtamo with
+  `OMP_NUM_THREADS=64`, and the chemprop worker is its child. Startup 14 s, all 10 models loaded.
+  Memory: API 4.8 GB + worker 0.9 GB of RSS; the cgroup shows 10.7 GB, because it counts the page
+  cache of the model files. No GPU.
+- **Re-verified against the running service** (not only the manual start of 2026-10-26): `GET /models`
+  15 ms with the 7 keys; the spec's mixed batch 200 with nulls on rows 2-3; 404 / `[]` / 422 as the spec
+  asks; 1,000 public molecules on hlm 21.9 s, the repeat byte-identical, no NaN or Infinity; `/models`
+  0.070 s at most during that request; the journal holds 0 of 978 SMILES and 0 of 1,003 mol_ids, and no
+  RDKit or descriptastorus line. The `version` strings equal those of 2026-10-26: no model was retrained.
+- **Client code (2026-12-02):** the section **Predict through the ML_Hub_API** of `vignettes/demo.ipynb`
+  (cells 26-27, before the assertions) reads a JSON array of `{mol_id, mol_smi}`, posts it in batches of
+  1,000, and writes the answers as JSON. `json` and `urllib.request` joined the notebook's import cell.
+  The cell runs twice with the same result, and gives nulls for a SMILES that RDKit cannot read.
+  Verified earlier, in the same code: 1,500 molecules split into 2 requests keep the input order, and
+  the repeated molecules get equal numbers.
+- **`nb_edit.py` cannot edit this notebook's cells** (2026-12-02): `vignettes/demo.ipynb` carried **no
+  cell ids**, and `apply` matches by id, so it refused every cell; `apply` also never adds a cell. The
+  notebook held **no outputs**, so a script added the 2 cells directly and lost nothing. An editor
+  (VS Code or Jupyter) then saved the file and gave 26 of the 30 cells an id, so `nb_edit` works on it
+  from now on. CAUTION: close the notebook in the editor before any script writes it.
+- **Operations.** The log is the journal: `journalctl -u ml-hub-api -f`, one line per request
+  (`mltrail.api <key> n=<mols> null=<nulls> <seconds>s`; the seconds include any wait for the lock).
+  CAUTION: the API reads the model versions only at startup. Restart the service after every retrain,
+  and give it about 15 s before the first request.
+- **Restart verified (2026-12-02):** the service runs under a new main pid, started 16:12:56 EST on
+  2026-11-23, and it answers. So every "Done when" check of the spec now passes.
+- **The API serves 13 of the 26 vault models** after the restart of 2026-12-02 (10 before). The Px
+  models 1, 4 and 6 stay out; reach them with `--predict --id <n>` or `reg.predict(...)`.
+  CAUTION: `Px_activity_1_12_rf` is id 6 (H236), not the served id 19 (H237, key `px_whispers`).
+  The two give different numbers.
+- **Open:** the hub owner (fchevillard) writes the hub-side client; the report
+  `docs/2026-10-26_ml-hub-api-report.md` carries a 2026-11-23 update at its top. The ADME session moves
+  its webapp to `mltrail.postprocess`. The commit `253ce97` still says "added API untested".
+
+## Status (2026-10-26) — ML_Hub_API built + tested
 - **Built:** `mltrail/api.py` (FastAPI, `127.0.0.1:8060`, env `ML`, one uvicorn worker), the hub's
   prediction API (spec `ADME_ML/docs/2026-10-21_ml-hub-api.md`, hub owner fchevillard; brief
   `docs/handoff.md`). "ML_hub" = MLTrail. It lives **inside this repo** (deviation from spec step 1).
@@ -63,6 +159,17 @@ Usable from the CLI (`mltrail --...`) and imported in notebooks (methods return 
     inputs; the CLI path sent SMILES only. Fixed by the worker. The CLI writes float32 as its shortest
     text (`2.4871` for 2.4870998859405518).
   - With `n_jobs=1`, 10 repeat forest calls are bit-identical, and equal the webapp's per-tree mean bit for bit.
+
+- **(2026-12-02) The four answer field names stay as they are:** `mol_id`, `mol_smi`,
+  `ppty_predicted`, `ppty_confidence`. The user asked about `compound / smiles / prediction /
+  confidence`, then kept the spec names. Provenance: the names come only from
+  `ADME_ML/docs/2026-10-21_ml-hub-api.md` — line 93 "echo every input key unchanged", line 96 "add
+  exactly two keys", line 36 "the hub matches answers by position and checks `mol_id`". No ADME_ML
+  code file uses them, so they live at this boundary only. fchevillard's client runs on this machine
+  (`serac-chemistry-services.service`, user fchevillard, port 8001), but its source is unreadable to
+  us, so no rename can be checked against it: a rename needs his agreement. The API log holds 14
+  predictions in 30 days (8 on the old `px_activity` key) — our own demo and tests, not hub traffic.
+  To read other names in a notebook, rename the frame after the answer, never the API.
 
 ## Status (2026-08-12)
 - **New built-in featurizer `H237` = H236 + the descriptastorus RDKit2D block** (`featurizers.py:h237`,
@@ -198,3 +305,12 @@ from any CWD — not the CWD's own `config.yaml`) → built-in defaults.
 ## Repo layout
 `mltrail/`: `__init__` (exposes Registry, load_config, predict), `config`, `schema`, `registry`, `readers`, `featurizers`, `backends`, `predict`, `training_sets`, `cli`, `api` (ML_Hub_API), `postprocess` (raw units + confidence), `chemprop_worker` (runs in the chemprop env, never imported by mltrail).
 `config/config.yaml` · `vignettes/demo.ipynb` · `tests/` · `wiki/` · `docs/` (handoff + API report) · `ml-hub-api.service` · `data/specs.txt` (vault `data/registry.json` + `data/training_sets/` gitignored). The live vault is `/data2/MLTrail_vault` (a separate mount).
+
+## ePSA API parity test on internal data (2026-12-02, `tests/test_api_epsa_internal.py`)
+Checks `POST /models/epsa/predict` against the ADME_ML round-trip cell (`Bioavailability_preds.ipynb` cell `d2dd5700`): load the bundle, re-featurize with H237, `align_features`, predict. Result on the live vault: 397 internal compounds, 0 nulls, max |api - round trip| = **0.0 exactly**, value sd 24.374 (so the match is not a constant).
+
+**Opt-in twice over.** This is the ONLY test that reads project data — the internal SMILES archived with the ePSA model. Gate: `MLTRAIL_INTERNAL_TESTS=1`, separate from `MLTRAIL_LIVE_TESTS`. It never prints a SMILES, a compound id or a per-compound value; every assertion is a count or one scalar. The default `discover -s tests` run is unaffected: 86 tests, 10 skipped.
+
+**A redeploy cannot break it.** Nothing is a frozen number. The test reads the served artifact from `GET /models` (`"id49 v1 (20261202_055538)"`), parses the version, and builds its reference with `details(id, version=...)`. Both sides then come from ONE artifact, so a new model version moves them together. This is why the tolerance is 1e-6 and not a correlation: a loose R² would still pass with a mis-ordered feature column, which is the failure the test exists to catch.
+
+**★ GAP PINNED — the API does not serve the distance confidence.** `CONFIDENCE_METHODS = (None, "conf_recal", "vote_margin")`. Vault model 49 was deployed on 2026-12-02 with `calibration.conf_terms = ['d_train']` and `ref_ids`, and the ADME webapp serves `exp(-clip(a + b*uq_std + d*d_train, 0)/rmse_cv)`. The API still answers plain `conf_recal`, so the SAME model gives two different confidences depending on the caller. Two tests pin this and will fail the day MLTrail learns the distance terms — that is the day `config/config.yaml` `api.models.epsa.confidence` must change from `conf_recal`. To close it, MLTrail needs: a `conf_dist` method, the `ref_ids` -> archived-SMILES lookup, and Morgan bits at predict time (`ADME_ML/python/functions.py`: `morgan_bits`, `nn_tanimoto_dist`, `conf_from_terms`).

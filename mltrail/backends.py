@@ -131,6 +131,11 @@ class ChempropWorker:
             raise RuntimeError(f"chemprop worker: {reply['error']}")
         return reply
 
+    def drop(self, checkpoint):
+        """Free the worker's copy of a checkpoint. Does nothing while no worker runs."""
+        if self.proc is not None:
+            self.call({"op": "drop", "path": str(checkpoint)})
+
     def load(self, checkpoint):
         """Load a checkpoint file once; return the model's output column names."""
         return self.call({"op": "load", "path": str(checkpoint)})["columns"]

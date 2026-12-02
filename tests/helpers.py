@@ -124,14 +124,16 @@ def chemprop_dir(root, name, meta=None):
 
 def fake_chemprop_call(requests):
     """A stand-in for ChempropWorker.call that keeps each request in `requests`. load gives 3 task
-    columns; predict gives row i, task j the value i + j, or None for a SMILES with no atoms (as the
-    real worker does)."""
+    columns; drop answers as the real worker does; predict gives row i, task j the value i + j, or
+    None for a SMILES with no atoms (as the real worker does)."""
     from rdkit import Chem
 
     def call(self, request):
         requests.append(request)
         if request["op"] == "load":
             return {"columns": ["t0", "t1", "t2"]}
+        if request["op"] == "drop":
+            return {"dropped": True}
         mols = [Chem.MolFromSmiles(s) for s in request["smiles"]]
         return {"preds": [[float(i + j) for j in range(3)] if m is not None and m.GetNumAtoms() else None
                           for i, m in enumerate(mols)]}

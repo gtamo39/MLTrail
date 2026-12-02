@@ -3,7 +3,36 @@
 2026-10-26 · for the hub owner (fchevillard) and the hub's Claude Code · from gtamo (MLTrail)
 
 Answer to the spec `ADME_ML/docs/2026-10-21_ml-hub-api.md`. The API is built and tested on bizon.
-It is not installed as a service yet: the install needs sudo (section 4).
+
+**Update 2026-11-23: the service runs.** The unit is installed and enabled, and the API answers on
+`http://127.0.0.1:8060`. I repeated the checks of section 3 against the running service, with the same
+results: `GET /models` 15 ms, 1,000 molecules 21.9 s, the repeat byte-identical, `/models` 0.070 s at
+most during that request, and no structure in the journal. The model versions in section 2 are
+unchanged. One check is still open: `sudo systemctl restart ml-hub-api` (section 4, step 2).
+You can now write the hub-side client.
+
+**Update 2026-12-02: 13 keys, and `px_activity` is gone.** Three changes, all in `api.models`:
+
+1. **`epsa` (new).** A deployed random forest for ePSA reached the vault today (id 49, H237 features,
+   397 training rows, CV R2 0.908, RMSE 7.6 A^2, identity transform). It is a regression model in A^2
+   with the same `conf_recal` confidence as the other ADME keys; the model carries its own calibration,
+   so the entry needs no second model.
+2. **`px_activity` -> `px_whispers`.** The same model (id 19), under its project name. **CAUTION: the
+   key `px_activity` no longer answers.** Use `POST /models/px_whispers/predict`.
+3. **`px_music` (id 18) and `px_high` (id 47), new.** The two other Px classifiers. Each one gives
+   P(positive class) and the `vote_margin` confidence, as `px_whispers` does. The three cover
+   different cohorts: see `positive_class` in the table of section 2.
+
+**A fourth change, the same day: `POST /reload`.** The API now follows the registry. It stats
+`registry.json` every 30 s, and loads a model again when the vault gives its id a newer version — no
+restart, and no request waits for the load. `POST /reload` does it at once and answers the keys it
+loaded with their versions. So a retrain reaches the hub by itself, and the `version` string of
+`GET /models` is the record of which model answered. A new KEY still needs a restart.
+
+I checked all 4 entries outside the service: two public molecules score, and a SMILES that RDKit
+cannot read gives null on both keys. The service answers with the new keys after
+`sudo systemctl restart ml-hub-api`. The other 9 keys keep their models, their versions and their
+contract.
 
 ## 1. Base URL and contract
 
@@ -11,7 +40,7 @@ It is not installed as a service yet: the install needs sudo (section 4).
 - `GET /models` and `POST /models/{key}/predict`, exactly as the spec describes.
 - Code: `mltrail/api.py` in the MLTrail repo (`/home/gtamo/MLTrail`). Unit file: `ml-hub-api.service`.
 
-## 2. `GET /models` (2026-10-26)
+## 2. `GET /models` (2026-10-26, rows added 2026-12-02)
 
 The `confidence` sentences are shortened here; the API returns them in full.
 
@@ -26,12 +55,15 @@ The `confidence` sentences are shortened here; the API returns them in full.
 | mdck | MDCK-MDR1 Papp A-B | 1e-6 cm/s | regression | null | id34 v2 (20260924_141225) + id26 v2 (20260924_130814) |
 | mdck_inh | MDCK-MDR1 Papp A-B + P-gp inhibitor | 1e-6 cm/s | regression | null | id46 v1 (20260924_141235) + id36 v2 (20260924_130817) |
 | ppb | PPB fraction unbound | % | regression | null | id27 v2 (20260924_130837) |
-| px_activity | Px activity | "" | classification | 1 <= n_down <= 12 | id19 v1 (20260818_103232) |
+| epsa | ePSA | A^2 | regression | null | id49 v1 (20261202_055538) · added 2026-12-02 |
+| px_whispers | Px_whispers | "" | classification | 1 <= ndown <= 12 | id19 v1 (20260818_103232) · was `px_activity` |
+| px_music | Px_music | "" | classification | ndown > 0 | id18 v1 (20260818_103023) · added 2026-12-02 |
+| px_high | Px_high | "" | classification | ndown > 25 | id47 v1 (20261103_074746) · added 2026-12-02 |
 
 `confidence`:
-- the 9 ADME keys: "exp(-max(0, a + b*std) / rmse_cv), where std is the spread of the endpoint's
+- the 10 ADME keys: "exp(-max(0, a + b*std) / rmse_cv), where std is the spread of the endpoint's
   random-forest trees and a, b, rmse_cv come from cross-validation residuals"
-- `px_activity`: "|2p - 1|, the vote margin of the random forest: 0 when the trees split evenly,
+- the 3 Px keys: "|2p - 1|, the vote margin of the random forest: 0 when the trees split evenly,
   1 when they all agree"
 
 ## 3. "Done when" results (bizon, 2026-10-26)
@@ -107,7 +139,10 @@ Choices where the spec is silent:
   confidence rises when the trees disagree. The user decided to return it as it is.
 - **solubility, logd, mlm, ppb:** their calibration intercept is negative, so a molecule with a very
   small tree spread gets exactly 1.0.
-- **px_activity:** `|2p - 1|` comes from p only, so this slider adds no information that the value
-  slider does not give.
+- **px_whispers, px_music, px_high:** `|2p - 1|` comes from p only, so this slider adds no
+  information that the value slider does not give.
+- **epsa:** the model also carries a richer confidence fit (`conf_terms`, `conf_coefs`: the tree
+  spread plus the distance to the training rows). The API uses the `recal_a + recal_b*std` line, as it
+  does for every other key, so its number differs from an app that reads `conf_coefs`.
 - The value of 8 endpoints comes from chemprop, but the confidence comes from the random forest of
   the same endpoint, as in the ADME webapp.

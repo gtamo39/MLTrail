@@ -171,9 +171,13 @@ client: the chemistry-services hub). Spec: `ADME_ML/docs/2026-10-21_ml-hub-api.m
 - `POST /models/{key}/predict`: a JSON array of `{"mol_id": str, "mol_smi": str, ...}`. The answer is
   the same array in the same order, each object plus `ppty_predicted` (raw units, or P(positive
   class)) and `ppty_confidence` (in [0, 1], or `null`). A molecule that cannot be scored gets `null`.
+- `POST /reload`: load any newer model version now; answers the keys it loaded and every key's version.
 
 The `api:` section of `config/config.yaml` lists the served models: a value model (`value_id`) and
 the model and method of the confidence (`confidence_id`, `confidence: conf_recal | vote_margin`).
+A bundle that carries its own `transform` and `calibration` is its own confidence model, so it needs
+no `confidence_id` (`ppb`, `epsa`). To serve one more vault model, add an entry and restart the
+service — the API reads this block only at start.
 The shared functions for raw units and confidence are in `mltrail/postprocess.py`.
 
 ```bash
@@ -183,8 +187,19 @@ OMP_NUM_THREADS=64 /home/gtamo/miniconda3/envs/ML/bin/uvicorn mltrail.api:app --
 curl -s http://127.0.0.1:8060/models
 ```
 
-The API loads every model at start (approximately 15 s), so restart it after a retrain. The unit file
-[`ml-hub-api.service`](ml-hub-api.service) holds the install commands (they need sudo).
+The API loads every model at start (approximately 15 s), and then follows the registry: a retrain
+that adds a version to a served id is picked up with no restart. `api.reload_seconds` (30) says how
+often it stats `registry.json`, and `POST /reload` loads a new version at once. The load runs outside
+the prediction lock, so no request waits for it, and a request that is running finishes on the model
+it started with. The log line of each request names the version that answered (`id32v2+id20v2`).
+
+**A new KEY in `api.models` still needs a restart**, because the config is read only at start. The unit
+file [`ml-hub-api.service`](ml-hub-api.service) holds the install commands (they need sudo).
+
+To predict a file of molecules, run the section **Predict through the ML_Hub_API** of
+[`vignettes/demo.ipynb`](vignettes/demo.ipynb). It reads a JSON array of `{mol_id, mol_smi}` objects,
+posts it in batches of 1,000, and writes the same array with `ppty_predicted` and `ppty_confidence`
+added. The cell prints the keys the service serves; set `KEY` to one of them.
 
 ### Inspecting the registry
 
@@ -249,9 +264,10 @@ MLTRAIL_LIVE_TESTS=1 OMP_NUM_THREADS=64 PYTHONPATH=/home/gtamo/MLTrail python -m
 mltrail/          config · schema · registry · readers · featurizers · backends · predict · training_sets · cli
                   api (ML_Hub_API) · postprocess (raw units, confidence) · chemprop_worker (runs in the chemprop env)
 config/           config.yaml
+python/           nb_edit.py — edit a notebook's cells without destroying its outputs
 docs/             handoff + the ML_Hub_API delivery report
 ml-hub-api.service  systemd unit of the API
-vignettes/        demo.ipynb   (public SMILES + synthetic models; mirrors the test suite)
+vignettes/        demo.ipynb   (public SMILES + synthetic models; mirrors the test suite, and calls the API)
 tests/            stdlib unittest suite
 wiki/             wiki.md — durable project memory
 data/             registry.json + models/ + training_sets/  (gitignored vault)

@@ -25,9 +25,11 @@ chemprop:
 # ppty_predicted (raw units: the model's own transform is inverted); `confidence_id` (default:
 # value_id) + `confidence` (conf_recal | vote_margin | null) give ppty_confidence.
 # The ids are the ADME webapp's (ADME_ML config MLTRAIL_IDS + webapp.value_model + extra_models).
-# The API loads the latest version of each id at startup: restart it after a retrain.
+# The API loads the latest version of each id, and `reload_seconds` picks up a newer one while
+# it runs. A new KEY in this block still needs a restart.
 api:
   max_batch: 1000       # molecules per request; a larger request gets 413
+  reload_seconds: 30    # how often to look for a newer model version in the registry; 0 never looks
   confidence_text:      # the GET /models `confidence` sentence of each method
     conf_recal: "exp(-max(0, a + b*std) / rmse_cv), where std is the spread of the endpoint's random-forest trees and a, b, rmse_cv come from cross-validation residuals"
     vote_margin: "|2p - 1|, the vote margin of the random forest: 0 when the trees split evenly, 1 when they all agree"
@@ -41,7 +43,10 @@ api:
     mdck:        {name: MDCK-MDR1 Papp A-B,                  unit: 1e-6 cm/s, value_id: 34, confidence_id: 26, confidence: conf_recal}
     mdck_inh:    {name: MDCK-MDR1 Papp A-B + P-gp inhibitor, unit: 1e-6 cm/s, value_id: 46, confidence_id: 36, confidence: conf_recal}
     ppb:         {name: PPB fraction unbound,                unit: '%',       value_id: 27, confidence: conf_recal}
-    px_activity: {name: Px activity,                         unit: '',        value_id: 19, confidence: vote_margin, positive_class: '1 <= n_down <= 12'}
+    epsa:        {name: ePSA,                                unit: 'A^2',     value_id: 49, confidence: conf_recal}
+    px_whispers: {name: Px_whispers,                         unit: '',        value_id: 19, confidence: vote_margin, positive_class: '1 <= ndown <= 12'}
+    px_music:    {name: Px_music,                            unit: '',        value_id: 18, confidence: vote_margin, positive_class: 'ndown > 0'}
+    px_high:     {name: Px_high,                             unit: '',        value_id: 47, confidence: vote_margin, positive_class: 'ndown > 25'}
 
 # Featurizer resolution. By DEFAULT MLTrail uses its own built-in, standalone featurizers
 # (MF_2048, H236 — RDKit only, no external path). To OVERRIDE with an external module, uncomment

@@ -4,11 +4,17 @@
                                   positive_class, confidence, version
     POST /models/{key}/predict -> the request array (objects with string mol_id, mol_smi), each
                                   object plus ppty_predicted and ppty_confidence, in the same order
+    POST /reload               -> load any newer model version now; answer the keys loaded
 
 Config `api.models` lists the served models: a value model (`value_id`, gives ppty_predicted in
 raw units) and the model + method of the confidence (`confidence_id`, `confidence`). The lifespan
 handler loads every model once; a model that fails to load is left out of /models and answers
-503. A lock serialises the predictions. No structure reaches the log. Run it with one worker:
+503. A lock serialises the predictions. No structure reaches the log.
+
+The registry says which version each id serves, so a retrain changes it. `api.reload_seconds`
+(0 = off) makes a daemon thread watch the registry file and load a newer version outside the
+lock, then swap it in; no request waits for the load. A new KEY still needs the config and a
+restart. Run it with one worker:
 
     OMP_NUM_THREADS=64 uvicorn mltrail.api:app --host 127.0.0.1 --port 8060 --workers 1
 """
@@ -17,6 +23,7 @@ import math
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -58,9 +65,29 @@ def number(x):
     return float(x) if math.isfinite(x) else None
 
 
+def entry_ids(spec):
+    """The model ids one `api.models` entry needs: the value model, then the confidence model."""
+    return list(dict.fromkeys([spec["value_id"], spec.get("confidence_id", spec["value_id"])]))
+
+
+def entry_stamp(spec, registry):
+    """The (id, version) pairs an entry serves right now — what a reload compares."""
+    return tuple((i, registry.details(i)["version"]) for i in entry_ids(spec))
+
+
+def stamp_text(stamp):
+    """A stamp as one log word: id32v2+id20v2."""
+    return "+".join(f"id{i}v{v}" for i, v in stamp)
+
+
+def checkpoints(entry):
+    """The chemprop checkpoints a loaded entry holds; empty for a sklearn entry."""
+    return {p["checkpoint"] for p in (entry["value"], entry["conf"]) if "checkpoint" in p}
+
+
 def load_entry(key, spec, registry, config, worker):
     """Load the models of one `api.models` entry once; return them with its GET /models object."""
-    ids = list(dict.fromkeys([spec["value_id"], spec.get("confidence_id", spec["value_id"])]))
+    ids = entry_ids(spec)
     entries = [registry.details(i) for i in ids]
     value = load_predictor(entries[0], config, worker=worker)
     conf = load_predictor(entries[1], config, worker=worker) if len(ids) == 2 else value
@@ -87,7 +114,8 @@ def load_entry(key, spec, registry, config, worker):
             "positive_class": spec.get("positive_class") if kind == "classification" else None,
             "confidence": (config["api"].get("confidence_text") or {}).get(method) if method else None,
             "version": " + ".join(f"id{e['id']} v{e['version']} ({e['date']})" for e in entries)}
-    return {"info": info, "value": value, "conf": conf, "method": method, "column": column, "transform": transform}
+    return {"info": info, "value": value, "conf": conf, "method": method, "column": column,
+            "transform": transform, "stamp": tuple((e["id"], e["version"]) for e in entries)}
 
 
 def values(m, df, feats):
@@ -124,28 +152,97 @@ def score(m, smiles):
 
 
 class Service:
-    """The served models, each loaded once, and the lock that serialises the predictions."""
+    """The served models, each loaded once, and the lock that serialises the predictions.
+
+    `refresh` loads an entry again when the registry gives one of its ids a newer version. It
+    loads outside the lock and then swaps the loaded dict, so no request waits for a load, and a
+    request that is running finishes on the model it started with.
+    """
 
     def __init__(self, config):
         api = config.get("api") or {}
+        self.config, self.specs = config, api.get("models") or {}
         self.max_batch = api.get("max_batch", 1000)
+        self.reload_seconds = api.get("reload_seconds", 0)
+        self.registry_path = Path(config["registry_path"])
         self.worker = ChempropWorker(config)
-        self.lock = threading.Lock()
+        self.lock, self.reload_lock, self.stop = threading.Lock(), threading.Lock(), threading.Event()
+        self.thread, self.mark = None, None
         self.models, self.errors = {}, {}
-        registry = Registry.from_config(config)
-        for key, spec in (api.get("models") or {}).items():
-            try:
-                self.models[key] = load_entry(key, spec, registry, config, self.worker)
-            except Exception as e:
-                self.errors[key] = f"{type(e).__name__}: {e}"
-                log.warning("%s not loaded: %s", key, self.errors[key])
+        self.refresh(force=True)
         log.info("serving %d models: %s", len(self.models), ", ".join(self.models))
+
+    def _mark(self):
+        """(mtime_ns, size) of the registry file, or None when it is missing."""
+        try:
+            stat = self.registry_path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    def refresh(self, force=False):
+        """Load every entry whose (id, version) changed; return the keys loaded.
+
+        The registry file is read only when its mtime or its size moved, so the check costs a
+        stat. A load that fails leaves the running model in place and its reason in `errors`.
+        """
+        with self.reload_lock:
+            mark = self._mark()
+            if not force and mark == self.mark:
+                return []
+            registry = Registry.from_config(self.config)
+            models, errors, done = dict(self.models), dict(self.errors), []
+            for key, spec in self.specs.items():
+                try:
+                    if key in models and models[key]["stamp"] == entry_stamp(spec, registry):
+                        continue
+                    entry = load_entry(key, spec, registry, self.config, self.worker)
+                except Exception as e:
+                    errors[key] = f"{type(e).__name__}: {e}"
+                    log.warning("%s not loaded: %s", key, errors[key])
+                    continue
+                models[key], _ = entry, errors.pop(key, None)
+                done.append(key)
+
+            # swap the whole dict, so a reader never sees it change under itself
+            live = set().union(*(checkpoints(e) for e in self.models.values()))
+            with self.lock:
+                self.models, self.errors, self.mark = models, errors, mark
+            for path in live - set().union(*(checkpoints(e) for e in models.values())):
+                self.worker.drop(path)
+            if done:
+                log.info("loaded %s", ", ".join(f"{k} {stamp_text(models[k]['stamp'])}" for k in done))
+            return done
+
+    def start(self):
+        """Start the registry watcher, when `api.reload_seconds` asks for one."""
+        if self.reload_seconds and self.thread is None:
+            self.thread = threading.Thread(target=self._watch, name="mltrail-reload", daemon=True)
+            self.thread.start()
+            log.info("watching %s every %s s", self.registry_path, self.reload_seconds)
+
+    def _watch(self):
+        """Call refresh every `reload_seconds` until close() sets the stop event."""
+        while not self.stop.wait(self.reload_seconds):
+            try:
+                self.refresh()
+            except Exception as e:
+                log.warning("reload failed: %s: %s", type(e).__name__, e)
+
+    def close(self):
+        """Stop the watcher, then the chemprop worker."""
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=30)
+            self.thread = None
+        self.worker.close()
 
     def predict(self, key, mols):
         """The request objects, each plus ppty_predicted and ppty_confidence, in order."""
-        if key in self.errors:
+        model = self.models.get(key)
+        if model is None and key in self.errors:
             raise HTTPException(503, f"model not loaded: {self.errors[key]}")
-        if key not in self.models:
+        if model is None:
             raise HTTPException(404, f"unknown model: {key}")
         if len(mols) > self.max_batch:
             raise HTTPException(413, f"too many molecules: {len(mols)} > {self.max_batch}")
@@ -155,11 +252,12 @@ class Service:
         t = time.time()
         try:
             with self.lock:
-                value, conf = score(self.models[key], [m.mol_smi for m in mols])
+                value, conf = score(model, [m.mol_smi for m in mols])
         except Exception as e:
             log.error("%s n=%d failed: %s", key, len(mols), type(e).__name__)
             raise HTTPException(500, f"prediction failed: {type(e).__name__}: {e}")
-        log.info("%s n=%d null=%d %.1fs", key, len(mols), int(np.isnan(value).sum()), time.time() - t)
+        log.info("%s %s n=%d null=%d %.1fs", key, stamp_text(model["stamp"]), len(mols),
+                 int(np.isnan(value).sum()), time.time() - t)
         return [{**m.model_dump(), "ppty_predicted": number(v), "ppty_confidence": number(c)}
                 for m, v, c in zip(mols, value, conf)]
 
@@ -170,8 +268,9 @@ def create_app(config=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.service = Service(config or default_config())
+        app.state.service.start()
         yield
-        app.state.service.worker.close()
+        app.state.service.close()
 
     app = FastAPI(title="ML_Hub_API", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -179,6 +278,13 @@ def create_app(config=None):
     def models():
         """The served models; answers from memory, so it never waits for a prediction."""
         return [m["info"] for m in app.state.service.models.values()]
+
+    @app.post("/reload")
+    def reload():
+        """Load any newer model version now; answer the keys loaded and every key's version."""
+        done = app.state.service.refresh(force=True)
+        return {"reloaded": done,
+                "versions": {k: m["info"]["version"] for k, m in app.state.service.models.items()}}
 
     @app.post("/models/{key}/predict")
     def predict(key: str, mols: list[Molecule]):

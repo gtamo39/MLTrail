@@ -59,7 +59,7 @@ def predict(model, smiles, x_d, batch_size):
 
 
 def main():
-    """Serve load / predict requests from stdin until it closes."""
+    """Serve load / drop / predict requests from stdin until it closes."""
     batch_size = int(sys.argv[1]) if len(sys.argv) > 1 else 64
 
     # replies on the real stdout; any other output goes to stderr
@@ -75,6 +75,9 @@ def main():
                 models[req["path"]] = load_model(req["path"]).eval()
                 columns = load_output_columns(req["path"]) or [f"pred_{j}" for j in range(models[req["path"]].n_tasks)]
                 reply = {"columns": columns}
+            elif req["op"] == "drop":
+                models.pop(req["path"], None)
+                reply = {"dropped": True}
             else:
                 reply = {"preds": predict(models[req["path"]], req["smiles"], req["x_d"], batch_size)}
         except Exception as e:
