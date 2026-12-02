@@ -313,4 +313,26 @@ Checks `POST /models/epsa/predict` against the ADME_ML round-trip cell (`Bioavai
 
 **A redeploy cannot break it.** Nothing is a frozen number. The test reads the served artifact from `GET /models` (`"id49 v1 (20261202_055538)"`), parses the version, and builds its reference with `details(id, version=...)`. Both sides then come from ONE artifact, so a new model version moves them together. This is why the tolerance is 1e-6 and not a correlation: a loose R² would still pass with a mis-ordered feature column, which is the failure the test exists to catch.
 
-**★ GAP PINNED — the API does not serve the distance confidence.** `CONFIDENCE_METHODS = (None, "conf_recal", "vote_margin")`. Vault model 49 was deployed on 2026-12-02 with `calibration.conf_terms = ['d_train']` and `ref_ids`, and the ADME webapp serves `exp(-clip(a + b*uq_std + d*d_train, 0)/rmse_cv)`. The API still answers plain `conf_recal`, so the SAME model gives two different confidences depending on the caller. Two tests pin this and will fail the day MLTrail learns the distance terms — that is the day `config/config.yaml` `api.models.epsa.confidence` must change from `conf_recal`. To close it, MLTrail needs: a `conf_dist` method, the `ref_ids` -> archived-SMILES lookup, and Morgan bits at predict time (`ADME_ML/python/functions.py`: `morgan_bits`, `nn_tanimoto_dist`, `conf_from_terms`).
+**★ GAP CLOSED, same day.** It was: `CONFIDENCE_METHODS` offered `conf_recal` and `vote_margin` only, so vault model 49 served plain `conf_recal` while the ADME webapp served the distance formula — one model, two confidences. The two tests that pinned it are now inverted: they assert the API serves what the bundle was calibrated with. See the next section.
+
+## conf_dist — the served confidence takes chemical distance (2026-12-02)
+`exp(-max(0, a + b*std + one coefficient per distance term) / rmse_cv)`. Each term is the nearest-neighbour Tanimoto distance from the molecule to a training block the bundle names in `ref_ids`; the API rebuilds those fingerprints once at startup from the archived training set. The tree spread says how much the forest disagrees with itself; it does not say whether the molecule looks like anything the forest saw.
+
+**Added:** `postprocess.morgan_bits` / `nn_tanimoto_dist` / `conf_dist`; `api.reference_bits` + `api.confidence_text`; `CONFIDENCE_METHODS` gains `conf_dist`; `config/config.yaml` gains the `conf_dist` sentence and flips `epsa` and `chromlogd` to it.
+
+**`morgan_bits` reproduces the `F*` block of H236/H237** — radius 2, 2048 bits, `includeChirality=True`, the same generator `featurizers.h236` uses. Verified bit-for-bit against `ADME_ML/python/functions.py` by an always-on parity test, which also checks `conf_dist` against `fn.conf_from_terms` (they agree to ~1e-16; the two build the design matrix differently).
+
+**Resolution is explicit, with a safe degrade.** The config asks for `conf_dist`. A bundle with no `conf_terms`, or whose `ref_ids` names a compound the archive does not hold, logs a WARN and serves `conf_recal` — the endpoint is never dropped. A SHORTER reference block would shift every distance off the plane the calibration was fitted on, so a partial block is refused outright. `GET /models` reports the sentence of the method ACTUALLY served, with the terms substituted into `<terms>`, because hub clients read that sentence.
+
+**Live vault, verified 2026-12-02:**
+
+| key | model | terms | reference blocks |
+|---|---|---|---|
+| epsa | id49 v1 | `d_train` | 397 |
+| chromlogd | id48 v2 | `d_pub + d_train` | 4199 / 4596 |
+
+The hub API and the ADME webapp now return the SAME confidence for the same molecule: max difference 5.6e-17 (epsa) and 1.1e-16 (chromlogd).
+
+**CAUTION — a config KEY change still needs a restart.** `reload_seconds: 30` picks up a newer model VERSION on its own, so a redeploy upgrades the terms live, but flipping `confidence:` does not take effect until `systemctl restart ml-hub-api`.
+
+**Tests:** `tests/test_api_conf_dist.py` (7, always on, public molecules + temp vault: the formula, that the terms change the answer, both degrade paths, the GET /models sentence, null handling, ADME_ML parity). Suite: 99 tests, 10 skipped.

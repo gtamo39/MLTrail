@@ -33,11 +33,12 @@ from rdkit import RDLogger
 
 from .backends import ChempropWorker, align_features
 from .config import default_config
-from .postprocess import conf_recal, inverse_transform, tree_std, vote_margin
+from .postprocess import (conf_dist, conf_recal, inverse_transform, morgan_bits,
+                          nn_tanimoto_dist, tree_std, vote_margin)
 from .predict import load_predictor, predict_frame
 from .registry import Registry
 
-CONFIDENCE_METHODS = (None, "conf_recal", "vote_margin")
+CONFIDENCE_METHODS = (None, "conf_recal", "conf_dist", "vote_margin")
 
 # mute the RDKit and descriptastorus logs
 RDLogger.DisableLog("rdApp.*")
@@ -85,6 +86,47 @@ def checkpoints(entry):
     return {p["checkpoint"] for p in (entry["value"], entry["conf"]) if "checkpoint" in p}
 
 
+def confidence_text(config, method, conf):
+    """The GET /models sentence of the method actually served, with <terms> filled in for conf_dist."""
+    text = (config["api"].get("confidence_text") or {}).get(method) if method else None
+    if text and method == "conf_dist":
+        text = text.replace("<terms>", " + ".join(conf["calibration"]["conf_terms"]))
+    return text
+
+
+def reference_bits(registry, entry, bundle, key):
+    """Morgan bits of the compounds each distance term of `bundle` measures against.
+
+    The bundle names them (`ref_ids`); the vault holds their SMILES in the archived training set.
+    Returns {} when the bundle carries no distance calibration, or when a block cannot be rebuilt
+    in full — the caller then serves conf_recal instead. A SHORTER reference block would shift every
+    distance away from the plane the calibration was fitted on, and the confidence would be wrong
+    without saying so.
+    """
+    calibration = (bundle or {}).get("calibration") or {}
+    if not calibration.get("conf_terms"):
+        return {}
+    try:
+        archive = registry.load_training_set(int(entry["id"]))
+        column = "compound_id" if "compound_id" in archive else "compound"
+        smiles = archive.set_index(column)["smiles"]
+        smiles = smiles[~smiles.index.duplicated()]
+    except Exception as ex:
+        log.warning("%s: training set unavailable (%s); serving conf_recal", key, ex)
+        return {}
+
+    out = {}
+    for term in calibration["conf_terms"]:
+        wanted = (bundle.get("ref_ids") or {}).get(term) or []
+        have = [i for i in wanted if i in smiles.index]
+        if not have or len(have) < len(wanted):
+            log.warning("%s: %s reference block incomplete in the vault (%d of %d); serving conf_recal",
+                        key, term, len(have), len(wanted))
+            return {}
+        out[term] = morgan_bits(smiles.loc[have].tolist())
+    return out
+
+
 def load_entry(key, spec, registry, config, worker):
     """Load the models of one `api.models` entry once; return them with its GET /models object."""
     ids = entry_ids(spec)
@@ -105,17 +147,30 @@ def load_entry(key, spec, registry, config, worker):
     # the confidence method must fit its model
     if method not in CONFIDENCE_METHODS:
         raise ValueError(f"unknown confidence method {method!r}; use one of {CONFIDENCE_METHODS}")
-    if method == "conf_recal" and not (conf.get("calibration") and hasattr(conf.get("model"), "estimators_")):
-        raise ValueError(f"conf_recal needs a forest with a calibration; model {ids[-1]} has none")
+    if method in ("conf_recal", "conf_dist") and not (conf.get("calibration")
+                                                      and hasattr(conf.get("model"), "estimators_")):
+        raise ValueError(f"{method} needs a forest with a calibration; model {ids[-1]} has none")
+
+    # conf_dist also needs the distance calibration AND its reference blocks; without either, the
+    # entry degrades to conf_recal, which every RF bundle can serve. GET /models then reports the
+    # sentence actually served, never the one the config asked for.
+    bits = reference_bits(registry, entries[-1], conf, key) if method == "conf_dist" else {}
+    if method == "conf_dist" and not bits:
+        log.warning("%s: no usable distance calibration on model %s; serving conf_recal", key, ids[-1])
+        method = "conf_recal"
+    if method == "conf_dist":
+        log.info("%s: conf_dist = uq_std + %s (%s)", key, " + ".join(conf["calibration"]["conf_terms"]),
+                 ", ".join(f"{t} ref {len(b)}" for t, b in bits.items()))
     if method == "vote_margin" and (kind != "classification" or conf is not value):
         raise ValueError("vote_margin needs a classifier that is also the value model")
 
     info = {"key": key, "name": spec["name"], "unit": spec.get("unit", ""), "kind": kind,
             "positive_class": spec.get("positive_class") if kind == "classification" else None,
-            "confidence": (config["api"].get("confidence_text") or {}).get(method) if method else None,
+            "confidence": confidence_text(config, method, conf),
             "version": " + ".join(f"id{e['id']} v{e['version']} ({e['date']})" for e in entries)}
     return {"info": info, "value": value, "conf": conf, "method": method, "column": column,
-            "transform": transform, "stamp": tuple((e["id"], e["version"]) for e in entries)}
+            "transform": transform, "ref_bits": bits,
+            "stamp": tuple((e["id"], e["version"]) for e in entries)}
 
 
 def values(m, df, feats):
@@ -127,13 +182,22 @@ def values(m, df, feats):
 
 def confidences(m, df, feats, value):
     """ppty_confidence for df[_key, smiles] in df order; null wherever the value is null."""
-    if m["method"] == "conf_recal":
+    if m["method"] in ("conf_recal", "conf_dist"):
         c = m["conf"]
         cfeats = feats if c["featurize"] is m["value"]["featurize"] else c["featurize"](
             pd.DataFrame({"compound": df["_key"], "smiles": df["smiles"]}))
         X = align_features(cfeats, c["feature_cols"])
-        spread = pd.DataFrame({"_key": cfeats["compound"].to_numpy(),
-                               "conf": conf_recal(tree_std(c["model"], X), c["calibration"]) if len(X) else []})
+        if not len(X):
+            scores = []
+        elif m["method"] == "conf_dist":
+            # the F* block of the featurized frame IS the Morgan fingerprint the terms measure with
+            qbits = cfeats[[col for col in cfeats.columns if col.startswith("F")]].to_numpy(np.uint8)
+            scores = conf_dist(tree_std(c["model"], X),
+                               {t: nn_tanimoto_dist(qbits, b) for t, b in m["ref_bits"].items()},
+                               c["calibration"])
+        else:
+            scores = conf_recal(tree_std(c["model"], X), c["calibration"])
+        spread = pd.DataFrame({"_key": cfeats["compound"].to_numpy(), "conf": scores})
         conf = df[["_key"]].merge(spread, on="_key", how="left")["conf"].to_numpy(float)
     elif m["method"] == "vote_margin":
         conf = vote_margin(value)

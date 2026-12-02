@@ -47,7 +47,8 @@ from mltrail.api import create_app
 from mltrail.backends import align_features, load_model
 from mltrail.config import default_config
 from mltrail.featurizers import get_featurizer
-from mltrail.postprocess import conf_recal, inverse_transform, tree_std
+from mltrail.postprocess import (conf_dist, conf_recal, inverse_transform, morgan_bits,
+                                nn_tanimoto_dist, tree_std)
 from test_api import _free_port, _request
 
 INTERNAL = os.environ.get("MLTRAIL_INTERNAL_TESTS") == "1"
@@ -110,7 +111,20 @@ def _build():
     X = align_features(feats, bundle["feature_cols"]).to_numpy()
     cell_value = _series(bundle["model"].predict(X), feats["compound"], len(smiles))
 
+    # the confidence the bundle was CALIBRATED with: uq_std + the distance to each pinned block
+    calibration = bundle["calibration"]
+    ref_conf_dist = None
+    if calibration.get("conf_terms"):
+        archive = reg.load_training_set(model_id).set_index("compound_id")["smiles"]
+        archive = archive[~archive.index.duplicated()]
+        qbits = feats[[c for c in feats.columns if c.startswith("F")]].to_numpy(np.uint8)
+        dists = {t: nn_tanimoto_dist(qbits, morgan_bits(archive.loc[bundle["ref_ids"][t]].tolist()))
+                 for t in calibration["conf_terms"]}
+        ref_conf_dist = _series(conf_dist(tree_std(bundle["model"], X), dists, calibration),
+                                feats["compound"], len(smiles))
+
     _CACHE["built"] = dict(
+        ref_conf_dist=ref_conf_dist,
         status=status, rows=rows, n=len(smiles), bundle=bundle, model_id=model_id, smiles=smiles,
         served=served, version=version, config=config, feats=feats, X=X, cell_value=cell_value,
         ref_value=inverse_transform(cell_value, bundle["transform"]),
@@ -177,40 +191,27 @@ class TestApiEpsaInternal(unittest.TestCase):
         # and the two reference arrays are then literally the same
         self.assertLess(float(np.nanmax(np.abs(b["ref_value"] - b["cell_value"]))), 1e-12)
 
-    def test_api_confidence_is_conf_recal_and_ignores_the_deployed_distance_terms(self):
-        """Input: a bundle whose calibration carries conf_terms (uq_std + d_train, deployed
-        2026-12-02) and ref_ids. Expect: the API still answers exp(-clip(recal_a + recal_b*std, 0)/
-        rmse_cv), because api.CONFIDENCE_METHODS offers conf_recal and vote_margin only. This PINS
-        that gap. It skips, not fails, on a bundle deployed without the terms — that is an ADME_ML
-        deployment choice, not an MLTrail regression."""
+    def test_api_confidence_is_the_deployed_distance_formula(self):
+        """Input: a bundle whose calibration carries conf_terms and ref_ids. Expect: the API answers
+        exp(-clip(a + b*uq_std + the distance terms, 0)/rmse_cv), rebuilding the reference
+        fingerprints from the archived training set. Before 2026-12-02 it answered plain conf_recal,
+        so the same model gave two different confidences to the webapp and to the hub."""
         b = self.b
-        if not b["bundle"]["calibration"].get("conf_terms"):
-            self.skipTest("the deployed bundle carries no distance calibration; no gap to pin")
-        # the served confidence is the uq_std-only line, to float precision
-        diff = float(np.nanmax(np.abs(b["api_conf"] - b["ref_conf"])))
-        self.assertLess(diff, 1e-6, f"max |api conf - conf_recal| = {diff:.3g}")
+        if b["ref_conf_dist"] is None:
+            self.skipTest("the deployed bundle carries no distance calibration")
+        diff = float(np.nanmax(np.abs(b["api_conf"] - b["ref_conf_dist"])))
+        # the served confidence IS the deployed one
+        self.assertLess(diff, 1e-9, f"max |api conf - deployed conf| = {diff:.3g}")
 
-    def test_served_confidence_differs_from_the_deployed_one(self):
-        """Expect: the distance confidence the bundle was calibrated with is NOT what the API serves,
-        and the difference is big enough to matter. Without this, the gap above could look harmless."""
+    def test_the_distance_terms_change_the_answer(self):
+        """Rationale: without this, the test above would still pass if the distance coefficients were
+        all zero. Expect: the served confidence differs from the uq_std-only conf_recal line."""
         b = self.b
-        ref = (b["bundle"].get("ref_ids") or {}).get("d_train")
-        if not ref or not b["bundle"]["calibration"].get("conf_terms"):
-            self.skipTest("the deployed bundle pins no d_train reference block")
-
-        # rebuild what the ADME webapp serves: uq_std + the distance to the training block
-        sys.path.insert(0, "/home/gtamo/ADME_ML")
-        import python.functions as fn
-        smi = Registry.from_config(b["config"]).load_training_set(b["model_id"]).set_index("compound_id")["smiles"]
-        frame = pd.DataFrame({
-            "uq_std": tree_std(b["bundle"]["model"], b["X"]),
-            "d_train": fn.nn_tanimoto_dist(
-                b["feats"][[c for c in b["feats"].columns if c.startswith("F")]].to_numpy(np.uint8),
-                fn.morgan_bits(smi.loc[[i for i in ref if i in smi.index]].tolist()))})
-        deployed = _series(fn.conf_from_terms(frame, b["bundle"]["calibration"]), b["feats"]["compound"], b["n"])
-        gap = float(np.nanmax(np.abs(deployed - b["api_conf"])))
-        # the two confidences disagree, so serving conf_recal is a real behaviour difference
-        self.assertGreater(gap, 1e-3, f"max |deployed conf - api conf| = {gap:.3g}")
+        if b["ref_conf_dist"] is None:
+            self.skipTest("the deployed bundle carries no distance calibration")
+        gap = float(np.nanmax(np.abs(b["api_conf"] - b["ref_conf"])))
+        # the distance terms move the confidence by a visible amount
+        self.assertGreater(gap, 1e-3, f"max |conf_dist - conf_recal| = {gap:.3g}")
 
 
 if __name__ == "__main__":

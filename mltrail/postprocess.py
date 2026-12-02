@@ -5,6 +5,8 @@ numbers cannot drift between them. A model bundle or a chemprop ``deploy_meta.js
 own `transform`; an RF bundle carries its `calibration`.
 """
 import numpy as np
+from rdkit import Chem, DataStructs
+from rdkit.Chem import rdFingerprintGenerator
 
 # modelling space -> raw units, keyed by a model's `transform`
 INVERSE = {
@@ -32,6 +34,62 @@ def conf_recal(std, calibration):
     the CV residuals.
     """
     resid = np.clip(calibration.get("recal_a", 0.0) + calibration.get("recal_b", 0.0) * np.asarray(std), 0.0, None)
+    return np.exp(-resid / calibration["rmse_cv"])
+
+
+def morgan_bits(smiles, n_bits=2048, radius=2):
+    """Morgan bits that reproduce the `F*` columns of the H236/H237 featurizers.
+
+    radius 2, 2048 bits, chirality included — the same generator `featurizers.h236` uses, so a
+    distance measured here is measured in the space the model trained in. An unparseable SMILES
+    gives an all-zero row, which sits at distance 1.0 from everything.
+
+    :param iterable smiles: SMILES strings
+    :param int n_bits: fingerprint length, matching the F column count
+    :param int radius: Morgan radius
+    :return array: (n, n_bits) uint8 fingerprint matrix
+    """
+    smiles = list(smiles)
+    gen = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=n_bits, includeChirality=True)
+    bits = np.zeros((len(smiles), n_bits), np.uint8)
+    for i, smi in enumerate(smiles):
+        mol = Chem.MolFromSmiles(smi) if isinstance(smi, str) and smi else None
+        if mol is not None:
+            DataStructs.ConvertToNumpyArray(gen.GetFingerprint(mol), bits[i])
+    return bits
+
+
+def nn_tanimoto_dist(query_bits, ref_bits):
+    """Nearest-neighbour Tanimoto distance of every query row to the reference rows.
+
+    0 means the reference set holds an identical fingerprint; 1 means no bit is shared with any
+    of them.
+
+    :param array query_bits: (n_query, n_bits) binary fingerprint matrix
+    :param array ref_bits: (n_ref, n_bits) binary fingerprint matrix
+    :return array: (n_query,) nearest-neighbour distance
+    """
+    a, b = np.asarray(query_bits, np.float32), np.asarray(ref_bits, np.float32)
+    inter = a @ b.T
+    return 1.0 - (inter / (a.sum(1)[:, None] + b.sum(1)[None, :] - inter + 1e-9)).max(1)
+
+
+def conf_dist(std, dists, calibration):
+    """Confidence in (0, 1] from the tree spread AND the distance to the model's reference blocks.
+
+    exp(-clip(a + b*std + one coefficient per distance term, 0) / rmse_cv). The tree spread says
+    how much the forest disagrees with itself; it does not say whether the molecule looks like
+    anything the forest saw. `calibration` carries `conf_terms` (the term names, in coefficient
+    order), `conf_coefs` (intercept, std, then one per term) and `rmse_cv`.
+
+    :param array std: the per-row tree spread
+    :param dict dists: term name -> (n,) distance array; must hold every name in conf_terms
+    :param dict calibration: the RF bundle's calibration
+    :return array: confidence per row
+    """
+    std = np.asarray(std, dtype=float)
+    columns = [np.ones(len(std)), std] + [np.asarray(dists[t], dtype=float) for t in calibration["conf_terms"]]
+    resid = np.clip(np.column_stack(columns) @ np.asarray(calibration["conf_coefs"], dtype=float), 0.0, None)
     return np.exp(-resid / calibration["rmse_cv"])
 
 
